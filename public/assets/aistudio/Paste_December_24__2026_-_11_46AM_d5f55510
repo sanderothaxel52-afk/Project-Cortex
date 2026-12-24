@@ -1,0 +1,1100 @@
+
+# Project Cortex – Phase 3: One-Click Automated Setup & Deployment
+
+## 1. Primary Objective
+
+Transform Project Cortex into a fully self-installing, self-configuring, and self-verifying local AI application.
+
+The user must be able to install and configure the entire Project Cortex environment by opening the application and pressing one button:
+
+**SET UP PROJECT CORTEX**
+
+After pressing this button, the application should automatically:
+
+1. Inspect the computer and operating system.
+2. Detect existing dependencies and software.
+3. Install missing prerequisites.
+4. Download and configure required local AI models.
+5. Set up the local database and application directories.
+6. Install and configure the Minecraft integration.
+7. Install and configure the optional Python learning worker.
+8. Configure communication between all components.
+9. Start the required local services.
+10. Run comprehensive diagnostics.
+11. Verify that the entire system works.
+12. Present a final setup report.
+
+The user should not need to open a terminal, manually download dependencies, edit configuration files, or follow external installation guides.
+
+This must be a genuine implementation, not a simulated installation wizard.
+
+**Do not use mock installation progress, fake success messages, fabricated system information, or placeholder setup operations.**
+
+---
+
+# 2. Important Development Requirements
+
+Before implementing anything:
+
+- Inspect the existing Project Cortex codebase.
+- Identify the existing framework, application architecture, database implementation, services, and configuration system.
+- Preserve all existing functionality and UI.
+- Extend the existing application instead of rebuilding it.
+- Reuse existing service interfaces wherever possible.
+- Keep the existing ten workspace views.
+- Maintain the existing local-only security architecture.
+
+Do not remove or replace existing features simply to make the setup system easier to implement.
+
+The setup system must work with the existing architecture and prepare it for future Tauri 2 packaging.
+
+## 2.1 Supported platform
+
+Primary target:
+
+- Windows 11, 64-bit.
+
+Secondary compatibility:
+
+- Windows 10, where technically feasible.
+
+Detect unsupported systems and explain the limitation clearly.
+
+## 2.2 Absolute offline-first requirement
+
+Project Cortex must never require cloud services for its core functionality.
+
+Permitted network activity:
+
+- Downloading software installers from official sources.
+- Downloading local AI models.
+- Downloading required dependencies.
+- Accessing the user's private Minecraft server.
+- Checking official software versions when the user explicitly enables update checking.
+
+Forbidden:
+
+- Cloud AI inference.
+- Cloud-hosted memory.
+- External databases.
+- Telemetry.
+- Analytics uploads.
+- Sending user data to external services.
+- Automatic installation of unrelated software.
+
+All downloaded components must run locally.
+
+After installation, the application must be capable of operating without internet access, provided its dependencies and models are already installed.
+
+---
+
+# 3. One-Click Setup Interface
+
+Create a dedicated Setup Center accessible from the Overview page and Settings.
+
+The Setup Center must contain one prominent primary button:
+
+**SET UP PROJECT CORTEX**
+
+When pressed, the application begins the entire setup process automatically.
+
+The interface must show:
+
+- Current installation stage.
+- Overall progress.
+- Current task.
+- Detailed installation log.
+- Download progress.
+- Estimated remaining time when it can be calculated reliably.
+- Warnings.
+- Errors.
+- Retry controls.
+- Cancel controls.
+
+Example interface:
+
+```text
+PROJECT CORTEX SETUP
+
+System inspection                 COMPLETE
+Runtime installation              COMPLETE
+Ollama installation                IN PROGRESS
+AI model download                  WAITING
+Database initialization            WAITING
+Minecraft integration              WAITING
+Learning worker                    WAITING
+Service configuration              WAITING
+System verification                WAITING
+
+[████████░░░░░░░░░░░░] 40%
+
+Currently installing Ollama...
+
+[View Details]                 [Cancel Setup]
+```
+
+This is an illustrative example, not hardcoded progress.
+
+Progress must reflect actual operations.
+
+## 3.1 Setup states
+
+Implement a proper setup state machine:
+
+- NOT_STARTED
+- INSPECTING
+- INSTALLING
+- DOWNLOADING
+- CONFIGURING
+- VERIFYING
+- COMPLETED
+- COMPLETED_WITH_WARNINGS
+- FAILED
+- CANCELLED
+- REPAIRING
+
+Persist setup state locally so that closing the application or restarting the computer does not destroy progress.
+
+If setup is interrupted, the application should resume from the last safe checkpoint.
+
+Do not repeat completed installation tasks unnecessarily.
+
+---
+
+# 4. Automatic System Inspection
+
+Before installing anything, perform a comprehensive system inspection.
+
+Collect real system information.
+
+## 4.1 Hardware detection
+
+Detect:
+
+- CPU model.
+- CPU core count.
+- Total RAM.
+- Available RAM.
+- GPU model.
+- GPU VRAM where available.
+- GPU driver version.
+- Operating system version.
+- Architecture.
+- Available disk space.
+- Disk locations.
+- Internet connectivity.
+
+Do not assume the computer has an NVIDIA GPU.
+
+Support hardware detection for:
+
+- NVIDIA.
+- AMD.
+- Intel integrated graphics.
+- CPU-only environments.
+
+Use appropriate Windows APIs or reliable local utilities.
+
+## 4.2 Dependency detection
+
+Check for:
+
+- Ollama.
+- Node.js.
+- npm.
+- Python.
+- Git, if needed.
+- Java, if needed by the selected Minecraft integration.
+- Tauri prerequisites.
+- Required Visual C++ runtimes.
+- Required application dependencies.
+- Existing Minecraft installation or server.
+
+For each dependency, determine:
+
+- Whether it is installed.
+- Installed version.
+- Whether the version is compatible.
+- Whether the service is running.
+- Whether the dependency is functional.
+
+Do not reinstall compatible software unnecessarily.
+
+If a dependency is missing, install it automatically when permitted.
+
+If an existing dependency is incompatible, explain why an update is required before modifying it.
+
+---
+
+# 5. Automatic Runtime Installation
+
+The application must install and configure the runtimes required by Project Cortex.
+
+## 5.1 Ollama
+
+Ollama is the primary local inference backend.
+
+The setup system should:
+
+1. Detect whether Ollama is installed.
+2. Determine its version.
+3. Install it if missing.
+4. Start its local service.
+5. Verify the local API responds.
+6. Configure Project Cortex to use the local API.
+7. Test model discovery.
+8. Prepare the model download process.
+
+Default endpoint:
+
+`http://127.0.0.1:11434`
+
+Do not assume that the service is running simply because the executable exists.
+
+If installation requires administrator permissions, request elevation through a legitimate Windows mechanism.
+
+Never silently bypass Windows security.
+
+## 5.2 Node.js
+
+Install a compatible Node.js LTS release if required by the existing Minecraft worker architecture.
+
+Verify:
+
+- Node executable.
+- npm executable.
+- Version compatibility.
+- Successful execution of a basic test script.
+
+## 5.3 Python
+
+Install a compatible Python version for the learning worker.
+
+Use a project-specific virtual environment.
+
+Do not modify the user's global Python packages unnecessarily.
+
+Create an isolated environment inside the Cortex data directory or application-managed environment directory.
+
+Install only the dependencies actually needed.
+
+## 5.4 Java
+
+Only install Java if the selected Minecraft integration requires it.
+
+Do not install Java simply because Minecraft is involved.
+
+If Minecraft already runs on a separate server, Java may already be handled by that server.
+
+---
+
+# 6. Intelligent AI Model Selection
+
+This is one of the most important parts of setup.
+
+Project Cortex must automatically choose an appropriate local model based on the detected hardware.
+
+Do not simply download the largest available model.
+
+## 6.1 Hardware-aware selection
+
+Create a model selection system that evaluates:
+
+- Total RAM.
+- Available RAM.
+- GPU VRAM.
+- CPU capabilities.
+- Model parameter count.
+- Quantization.
+- Expected memory usage.
+- Context length.
+- Inference performance.
+
+The selection algorithm should prioritize:
+
+1. Reliable local inference.
+2. Acceptable response speed.
+3. Adequate reasoning ability.
+4. Memory efficiency.
+5. Compatibility with Ollama.
+
+Provide three model profiles:
+
+**Lightweight**
+
+For computers with limited resources.
+
+**Balanced**
+
+For ordinary gaming PCs and workstations.
+
+**Advanced**
+
+For computers with substantial memory and GPU resources.
+
+The default should be Balanced unless hardware limitations suggest otherwise.
+
+## 6.2 Model installation
+
+The setup process must:
+
+1. Query Ollama for available models.
+2. Check whether a suitable model already exists.
+3. Select an appropriate model if none exists.
+4. Download it through Ollama.
+5. Display real download progress where available.
+6. Verify that the model appears locally.
+7. Run a small inference test.
+8. Save the selected model configuration.
+
+Use official model identifiers and verify that the chosen model is compatible with the installed Ollama version.
+
+Do not invent model names.
+
+## 6.3 Embedding model
+
+Install a separate local embedding model if the memory architecture requires one.
+
+Verify that embeddings can actually be generated.
+
+Configure it for semantic memory search.
+
+## 6.4 Existing models
+
+If the user already has compatible models installed, reuse them.
+
+Do not download duplicate copies unnecessarily.
+
+Allow the user to change models later from the Models workspace.
+
+---
+
+# 7. Automatic Database Setup
+
+Initialize the existing SQLite architecture.
+
+The setup system must:
+
+1. Create the required application data directories.
+2. Create the database if missing.
+3. Apply database migrations.
+4. Create required tables and indexes.
+5. Initialize configuration records.
+6. Verify database integrity.
+7. Test writing and reading data.
+8. Verify memory persistence.
+9. Configure automatic backups.
+
+All data must remain local.
+
+Suggested directory structure:
+
+```text
+.cortex-data/
+│
+├── database/
+│   ├── cortex.db
+│   └── backups/
+│
+├── models/
+│
+├── workers/
+│   ├── minecraft/
+│   └── learning/
+│
+├── logs/
+│
+├── configuration/
+│
+├── cache/
+│
+└── downloads/
+```
+
+Adapt this structure to the existing codebase if an equivalent structure already exists.
+
+Do not create a second database if the application already has a working database.
+
+---
+
+# 8. Automatic Minecraft Integration
+
+The application must automatically prepare the Minecraft integration.
+
+The intended architecture uses a local Node.js worker with Mineflayer.
+
+## 8.1 Worker installation
+
+Automatically:
+
+1. Install Node.js if necessary.
+2. Create the Minecraft worker directory.
+3. Install the required compatible dependencies.
+4. Configure the worker.
+5. Verify Mineflayer can be imported.
+6. Start the worker.
+7. Verify its local communication endpoint.
+8. Test its basic health endpoint.
+
+Use compatible, pinned dependency versions.
+
+Do not blindly install the latest versions if they break compatibility.
+
+## 8.2 Minecraft connection configuration
+
+Create a connection setup screen.
+
+Allow the user to enter:
+
+- Server address.
+- Port.
+- Minecraft username.
+- Authentication mode.
+- Minecraft version, if necessary.
+
+Do not automatically connect to public servers.
+
+Do not request or store Microsoft passwords.
+
+Support legitimate authentication methods compatible with Mineflayer.
+
+The Minecraft worker should only connect after the user explicitly authorizes the connection.
+
+## 8.3 Automatic Minecraft testing
+
+After configuration, test:
+
+- Worker startup.
+- Communication with the main application.
+- Minecraft server reachability.
+- Successful connection, when explicitly authorized.
+- Basic player information.
+- Basic movement capability.
+
+If no Minecraft server is configured, mark the integration as READY FOR CONFIGURATION rather than FAILED.
+
+The rest of Project Cortex must still work.
+
+---
+
+# 9. Automatic Learning Worker Setup
+
+Prepare the local learning environment.
+
+Use a dedicated Python virtual environment.
+
+Install only the packages needed by the actual implementation.
+
+Potential dependencies:
+
+- PyTorch.
+- Gymnasium.
+- NumPy.
+- Supporting libraries required by implemented learning algorithms.
+
+## 9.1 Hardware compatibility
+
+Detect whether PyTorch can use:
+
+- CUDA.
+- CPU.
+- Other supported acceleration backends.
+
+Do not assume CUDA is available.
+
+If the user's GPU does not support the installed PyTorch CUDA build, configure CPU execution rather than leaving the worker broken.
+
+Do not install a CUDA toolkit unless the actual implementation requires it.
+
+## 9.2 Learning worker verification
+
+Test:
+
+- Python startup.
+- Package imports.
+- Tensor operations.
+- Basic environment initialization.
+- Communication with the main application.
+- Saving and restoring a simple learning checkpoint.
+
+Do not claim that reinforcement learning is active simply because PyTorch is installed.
+
+Only mark learning as operational when an actual implemented learning task passes its tests.
+
+---
+
+# 10. Automatic Service Orchestration
+
+Project Cortex must have a central service manager.
+
+It should manage:
+
+- Main application backend.
+- Ollama.
+- Cognitive engine.
+- Database.
+- Minecraft worker.
+- Learning worker.
+- Optional embedding service.
+
+Each service needs:
+
+- Startup.
+- Shutdown.
+- Restart.
+- Health checks.
+- Timeout handling.
+- Error reporting.
+- Dependency ordering.
+
+Example:
+
+```text
+START PROJECT CORTEX
+
+1. Initialize database
+2. Verify Ollama
+3. Load selected AI model
+4. Initialize cognitive engine
+5. Start Minecraft worker
+6. Start learning worker
+7. Verify internal communication
+8. Enable autonomous operation
+```
+
+Services that are optional must not prevent the core application from starting.
+
+For example, the AI should still work without Minecraft.
+
+The cognitive engine should still function without reinforcement learning.
+
+Use a dependency graph rather than a collection of unrelated startup scripts.
+
+---
+
+# 11. Automatic Configuration
+
+Create a configuration manager.
+
+It must automatically generate and maintain:
+
+- Local service endpoints.
+- Worker ports.
+- Database paths.
+- Model configuration.
+- Runtime paths.
+- Logging configuration.
+- Memory settings.
+- Resource limits.
+- Service startup settings.
+
+Avoid hardcoded machine-specific paths.
+
+Use Windows-compatible path handling.
+
+Validate configuration before starting services.
+
+If configuration is invalid, repair it automatically when safe.
+
+If an automatic repair could destroy user data or alter existing installations, request confirmation first.
+
+---
+
+# 12. Automatic Diagnostics and Repair
+
+Create a proper diagnostic system.
+
+The user should be able to press:
+
+**RUN SYSTEM DIAGNOSTICS**
+
+The application should test every major component.
+
+Example:
+
+| Component | Test |
+|---|---|
+| Ollama | API response and model availability |
+| AI model | Actual inference |
+| Embeddings | Generate a test embedding |
+| SQLite | Write, read, and integrity check |
+| Cognitive engine | Complete a test cycle |
+| Memory | Store and retrieve a test memory |
+| Minecraft worker | Health endpoint |
+| Learning worker | Import and tensor test |
+| Communication | Internal request/response |
+| Storage | Check available space |
+
+Every test must perform a real operation.
+
+## 12.1 Automatic repair
+
+If something fails:
+
+1. Identify the failing component.
+2. Determine the likely cause.
+3. Check whether automatic repair is safe.
+4. Perform safe repairs.
+5. Repeat the failed test.
+6. Record the result.
+
+Examples:
+
+- Ollama stopped: restart it.
+- Worker crashed: restart it.
+- Missing Python dependency: install it.
+- Invalid configuration: regenerate safe defaults.
+- Database migration incomplete: resume migration.
+- Corrupt temporary cache: rebuild it.
+
+Never automatically delete user memories, goals, settings, or other persistent data.
+
+Provide a repair log.
+
+---
+
+# 13. Resource Management
+
+Project Cortex must not consume the entire computer simply because it has been given permission to exist.
+
+Implement resource management.
+
+Monitor:
+
+- RAM usage.
+- CPU usage.
+- GPU usage where available.
+- VRAM usage where available.
+- Disk usage.
+- Model memory requirements.
+
+Create configurable resource limits.
+
+When memory pressure becomes too high:
+
+- Reduce model context where appropriate.
+- Stop optional background workers.
+- Pause nonessential learning tasks.
+- Notify the user.
+- Preserve the database and current state.
+
+The system must never silently sacrifice data to free memory.
+
+---
+
+# 14. Windows Desktop Deployment
+
+The existing application must be prepared for proper Windows desktop deployment.
+
+The intended final architecture is:
+
+- Tauri 2 desktop application.
+- Existing frontend.
+- Rust backend.
+- Local Node.js worker.
+- Local Python worker.
+- SQLite database.
+- Ollama local runtime.
+
+## 14.1 Tauri integration
+
+Implement the Tauri 2 IPC contract documented in the existing application.
+
+Use secure, explicitly defined commands for:
+
+- System inspection.
+- Dependency installation.
+- File operations.
+- Process management.
+- Service management.
+- Setup orchestration.
+- Diagnostics.
+- Worker communication.
+
+Do not expose unrestricted shell execution to the frontend.
+
+Use a strict command allowlist.
+
+The setup manager should run privileged operations only when necessary.
+
+## 14.2 Packaging
+
+Prepare a Windows installer that:
+
+- Installs Project Cortex.
+- Creates application directories.
+- Registers necessary application components.
+- Provides shortcuts.
+- Preserves user data during upgrades.
+- Supports uninstalling Project Cortex.
+
+External runtimes and models should be managed separately where necessary.
+
+Do not bundle enormous AI models into the application installer.
+
+The installer should instead let the application download the selected model during setup.
+
+Uninstalling the application must not silently delete user data.
+
+Provide an explicit option for deleting persistent Cortex data.
+
+## 14.3 First launch
+
+When the user launches Project Cortex for the first time:
+
+- Detect whether setup has been completed.
+- If not, open the Setup Center automatically.
+- Present the primary setup button.
+- Start the setup workflow when pressed.
+
+After setup is complete, the normal Overview page should open on subsequent launches.
+
+---
+
+# 15. Setup Profiles
+
+Create three setup profiles.
+
+**Minimal**
+
+Installs only what is required for local AI inference, memory, and the cognitive engine.
+
+**Full**
+
+Installs all supported components, including Minecraft and the learning worker.
+
+**Custom**
+
+Allows individual components to be selected.
+
+Default selection: Full.
+
+Optional components should be clearly identified.
+
+The setup must never fail entirely because an optional component is unavailable.
+
+If a user has no Minecraft installation or server, the Minecraft integration can remain configured but disconnected.
+
+---
+
+# 16. Security Requirements
+
+Security is not an optional feature.
+
+Maintain the existing security rules and expand them where necessary.
+
+- Local inference only.
+- Loopback-only internal service communication.
+- Private LAN access only for explicitly configured Minecraft servers.
+- No arbitrary external API endpoints.
+- No cloud fallback.
+- No unrestricted shell commands.
+- No automatic execution of downloaded scripts without verification.
+- Validate downloaded installers and package sources.
+- Prefer official distribution channels.
+- Verify checksums or signatures when publishers provide them.
+- Use least-privilege permissions.
+- Protect authentication tokens.
+- Never store passwords in plaintext.
+- Do not expose service ports publicly.
+- Do not enable remote administration by default.
+
+All downloaded dependencies must come from trusted, documented sources.
+
+Display the source and version of installed software in the installation log.
+
+---
+
+# 17. User Experience
+
+The setup process should feel like installing a polished desktop application, not debugging a development environment.
+
+The user should not need to understand:
+
+- Python environments.
+- Node package managers.
+- Ollama commands.
+- SQLite migrations.
+- Worker ports.
+- Tauri IPC.
+- Environment variables.
+
+Hide technical complexity by default.
+
+Provide an expandable Advanced Details section for users who want to inspect the actual operations.
+
+Use clear messages.
+
+Bad:
+
+"Process failed with exit code 1."
+
+Good:
+
+"Project Cortex could not install the Python learning dependencies. Your AI core is unaffected. Details are available in the installation log."
+
+Errors must identify:
+
+- What failed.
+- Why it failed, if known.
+- Whether the main application is affected.
+- What the application attempted.
+- What the user can do next.
+
+---
+
+# 18. Setup Completion Criteria
+
+Do not mark setup as completed merely because downloads finished.
+
+The system must pass actual tests.
+
+Required core tests:
+
+- Application directories exist.
+- SQLite database opens.
+- Database write/read test passes.
+- Ollama is reachable.
+- Selected AI model exists.
+- Real local inference succeeds.
+- Embedding generation succeeds if enabled.
+- Cognitive engine completes a real test cycle.
+- Memory can be stored and retrieved.
+- Internal services communicate correctly.
+
+Optional integration tests:
+
+- Minecraft worker starts.
+- Minecraft connection works when configured and authorized.
+- Learning worker starts.
+- PyTorch operations work.
+- Learning checkpoint can be saved and loaded.
+
+Use separate statuses:
+
+- CORE READY
+- FULLY READY
+- READY WITH OPTIONAL COMPONENTS MISSING
+- SETUP INCOMPLETE
+
+Never falsely claim that a component is operational.
+
+---
+
+# 19. Final Setup Dashboard
+
+After setup, display a final report.
+
+Example:
+
+```text
+PROJECT CORTEX SETUP COMPLETE
+
+CORE SYSTEM
+  SQLite Database             READY
+  Ollama Runtime               READY
+  Local AI Model               READY
+  Embedding Model              READY
+  Cognitive Engine             READY
+  Memory System                READY
+
+INTEGRATIONS
+  Minecraft Worker             READY
+  Minecraft Server             NOT CONFIGURED
+  Python Learning Worker       READY
+  PyTorch                      READY
+
+SYSTEM
+  Local-only Security          VERIFIED
+  Internal Communication       VERIFIED
+  Diagnostics                  PASSED
+
+[OPEN PROJECT CORTEX]
+[RUN DIAGNOSTICS]
+[VIEW INSTALLATION LOG]
+```
+
+All displayed statuses must come from actual diagnostic results.
+
+---
+
+# 20. Implementation Architecture
+
+Build the setup system as a modular subsystem.
+
+Suggested modules:
+
+```text
+setup/
+│
+├── SetupOrchestrator
+├── SystemInspector
+├── HardwareDetector
+├── DependencyManager
+├── RuntimeInstaller
+├── OllamaInstaller
+├── ModelManager
+├── DatabaseInitializer
+├── MinecraftInstaller
+├── PythonEnvironmentManager
+├── ServiceManager
+├── ConfigurationManager
+├── DiagnosticEngine
+├── RepairManager
+├── ProgressReporter
+└── SetupStateManager
+```
+
+Adapt these names and responsibilities to the existing project architecture.
+
+Each module must have clear interfaces, typed inputs and outputs, error handling, and test coverage.
+
+Do not put the entire installation system inside one enormous React component.
+
+The frontend should display and control setup operations. The trusted backend should perform system operations.
+
+For the browser-based development environment, create a clearly separated development implementation that can simulate unavailable host capabilities only in explicitly labeled development mode. Never report simulated operations as real installation success.
+
+The production Tauri implementation must perform real system operations.
+
+---
+
+# 21. Development Order
+
+Implement the system in the following order.
+
+### Phase A: Setup foundation
+
+- Setup state machine.
+- Progress reporting.
+- Persistent setup checkpoints.
+- System inspection.
+- Hardware detection.
+
+### Phase B: Runtime installation
+
+- Ollama.
+- Node.js.
+- Python.
+- Required dependencies.
+
+### Phase C: AI configuration
+
+- Hardware-aware model selection.
+- Model downloads.
+- Embedding model setup.
+- Inference verification.
+
+### Phase D: Application initialization
+
+- Database setup.
+- Migrations.
+- Configuration generation.
+- Memory verification.
+
+### Phase E: Integrations
+
+- Minecraft worker.
+- Python learning worker.
+- Internal communication.
+- Service orchestration.
+
+### Phase F: Diagnostics and repair
+
+- Full health checks.
+- Automatic safe repair.
+- Recovery after interrupted setup.
+
+### Phase G: Desktop deployment
+
+- Tauri 2 backend implementation.
+- Windows installer.
+- First-launch setup.
+- Upgrade and uninstall handling.
+
+### Phase H: Final verification
+
+- Clean Windows installation test.
+- Existing dependency test.
+- Offline-after-install test.
+- Interrupted setup recovery test.
+- Missing optional component test.
+- Low-resource hardware test.
+- Security tests.
+
+---
+
+# 22. Strict Acceptance Tests
+
+The implementation is not finished until these scenarios work.
+
+**Scenario 1: Completely fresh installation**
+
+A Windows 11 computer has no Project Cortex dependencies installed.
+
+The user installs Project Cortex, opens it, presses SET UP PROJECT CORTEX, and the application installs and configures all supported components.
+
+**Scenario 2: Existing Ollama installation**
+
+The computer already has Ollama and compatible models.
+
+Project Cortex detects and reuses them without downloading unnecessary duplicates.
+
+**Scenario 3: Missing internet connection**
+
+Project Cortex detects that downloads are unavailable, explains the limitation, and does not pretend setup succeeded.
+
+Previously downloaded components remain usable.
+
+**Scenario 4: Interrupted installation**
+
+The computer shuts down during setup.
+
+On restart, Project Cortex resumes safely without corrupting the installation or database.
+
+**Scenario 5: Missing Minecraft server**
+
+The application successfully completes core setup while leaving Minecraft ready for later configuration.
+
+**Scenario 6: Insufficient hardware**
+
+The application selects a smaller model or CPU-compatible configuration instead of attempting an impossible installation.
+
+**Scenario 7: Broken worker**
+
+The application detects the failed worker, attempts a safe restart or repair, and reports the result.
+
+**Scenario 8: No cloud connectivity**
+
+After all dependencies and models are installed, disconnect the computer from the internet.
+
+Core AI inference, memory, cognitive processing, and local integrations must continue functioning.
+
+---
+
+# 23. Final Instructions
+
+The most important requirement is that this must become a real one-click setup system.
+
+Do not merely create a setup page with buttons that display fake progress.
+
+Do not create mock installers.
+
+Do not claim that browser-based code can install Windows software, manage native processes, or access arbitrary system directories without a native backend.
+
+If a capability requires Tauri 2, implement the actual Tauri 2 backend interface and clearly identify anything that cannot execute inside the current Google AI Studio preview environment.
+
+If the existing application cannot yet perform native installation, prioritize building the complete setup architecture and the native backend required to make it work.
+
+Preserve all existing Project Cortex features.
+
+At the end, provide:
+
+1. A list of implemented features.
+2. A list of features requiring native Tauri execution.
+3. A list of external downloads and their official sources.
+4. A list of tested scenarios.
+5. Any remaining limitations.
+6. Exact instructions for building the Windows installer.
+
+**The final user experience should be simple: install Project Cortex, open it, press one button, wait for setup to finish, and start using the application.**

@@ -1,0 +1,6 @@
+{
+  "name": "Project Cortex",
+  "description": "Local-first cognitive architecture workbench and autonomous Minecraft agent console built for offline operation with Ollama and SQLite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

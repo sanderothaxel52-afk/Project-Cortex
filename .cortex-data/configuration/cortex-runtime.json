@@ -1,0 +1,28 @@
+{
+  "generatedAt": "2026-12-24T10:53:21.367Z",
+  "profile": "full",
+  "offlineLock": true,
+  "endpoints": {
+    "ollama": "http://127.0.0.1:11434",
+    "minecraftWorker": "http://127.0.0.1:4101",
+    "pythonWorker": "http://127.0.0.1:4102"
+  },
+  "resourceLimits": {
+    "recommendedWorkingMemoryCapacity": 8,
+    "maxContextLength": 2048,
+    "pauseOptionalWorkersAtRamPercent": 80
+  },
+  "modelRecommendation": {
+    "tier": "lightweight",
+    "reasoningModel": "llama3.2:3b",
+    "embeddingModel": "nomic-embed-text",
+    "parameterSize": "3B",
+    "quantization": "Q4_K_M",
+    "estimatedRamBytes": 3006477107,
+    "recommendedContextLength": 4096,
+    "officialOllamaLibraryUrl": "https://ollama.com/library/llama3.2",
+    "computeMode": "cpu",
+    "reusingInstalledModel": false,
+    "rationale": "Selected lightweight profile (llama3.2:3b) for 4.0 GB total RAM, 4 CPU cores, and CPU-only / GPU unavailable in current host environment using CPU execution."
+  }
+}

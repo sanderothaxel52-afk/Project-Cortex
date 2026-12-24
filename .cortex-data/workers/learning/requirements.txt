@@ -1,0 +1,9 @@
+# Project Cortex isolated Python RL worker dependencies
+# Detected target compute mode: CPU
+# Install inside .cortex-data/workers/learning/.venv only
+
+torch>=2.3.0
+gymnasium>=0.29.1
+numpy>=1.26.4
+fastapi>=0.111.0
+uvicorn>=0.30.0
