@@ -2,10 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::{create_dir_all, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, System};
@@ -21,6 +24,43 @@ const ALLOWED_WINGET_PACKAGES: &[(&str, &str)] = &[
 
 const MAX_SERVICE_RETRIES: u32 = 3;
 const SIDECAR_STARTUP_TIMEOUT_MS: u64 = 25_000;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
 
 #[derive(Clone, Serialize)]
 struct ServiceLogLine {
@@ -234,6 +274,7 @@ fn find_free_loopback_port() -> Result<u16, String> {
 }
 
 /// Minimal pure-std HTTP loopback request helper (only connects to 127.0.0.1).
+/// Uses HTTP/1.0 so responses are returned without Transfer-Encoding: chunked framing.
 fn loopback_http_request(port: u16, method: &str, path: &str, body: Option<&str>, timeout_ms: u64) -> Result<(u16, String), String> {
     let addr = format!("127.0.0.1:{port}").parse().map_err(|e| format!("Invalid address: {e}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
@@ -244,12 +285,12 @@ fn loopback_http_request(port: u16, method: &str, path: &str, body: Option<&str>
     let payload = body.unwrap_or("");
     let req = if method == "POST" {
         format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
         format!(
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
         )
     };
 
@@ -263,7 +304,11 @@ fn loopback_http_request(port: u16, method: &str, path: &str, body: Option<&str>
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
-    let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    let body_part = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .to_string();
     Ok((status, body_part))
 }
 
@@ -280,31 +325,56 @@ fn stop_owned_child_map(map: &mut HashMap<String, Child>, key: &str) -> bool {
     false
 }
 
+fn resolve_resource_candidate(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut direct = root.to_path_buf();
+    let mut nested = root.join("resources");
+    for p in parts {
+        direct.push(p);
+        nested.push(p);
+    }
+    if direct.exists() {
+        return Some(strip_windows_verbatim_prefix(direct));
+    }
+    if nested.exists() {
+        return Some(strip_windows_verbatim_prefix(nested));
+    }
+    None
+}
+
 fn resolve_node_binary(resource_root: &Option<PathBuf>) -> PathBuf {
+    let bin_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
     if let Some(root) = resource_root {
-        let bundled = if cfg!(target_os = "windows") {
-            root.join("runtime").join("node.exe")
-        } else {
-            root.join("runtime").join("node")
-        };
-        if bundled.exists() {
-            return bundled;
+        if let Some(found) = resolve_resource_candidate(root, &["runtime", bin_name]) {
+            return found;
         }
     }
-    PathBuf::from("node")
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(found) = resolve_resource_candidate(exe_dir, &["runtime", bin_name]) {
+                return found;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
 }
 
 fn resolve_server_entry(resource_root: &Option<PathBuf>) -> Option<PathBuf> {
     if let Some(root) = resource_root {
-        let candidate = root.join("server").join("server.js");
-        if candidate.exists() {
-            return Some(candidate);
+        if let Some(found) = resolve_resource_candidate(root, &["server", "server.js"]) {
+            return Some(found);
+        }
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(found) = resolve_resource_candidate(exe_dir, &["server", "server.js"]) {
+                return Some(found);
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         let dev_standalone = cwd.join(".next").join("standalone").join("server.js");
         if dev_standalone.exists() {
-            return Some(dev_standalone);
+            return Some(strip_windows_verbatim_prefix(dev_standalone));
         }
     }
     None
@@ -314,7 +384,7 @@ fn copy_dir_if_missing(src: &Path, dst: &Path) {
     if !src.exists() {
         return;
     }
-    let _ = std::fs::create_dir_all(dst);
+    let _ = create_dir_all(dst);
     if let Ok(entries) = std::fs::read_dir(src) {
         for entry in entries.flatten() {
             let from = entry.path();
@@ -330,10 +400,22 @@ fn copy_dir_if_missing(src: &Path, dst: &Path) {
 
 fn provision_bundled_workers(resource_root: &Option<PathBuf>, data_dir: &Path) {
     let target_workers = data_dir.join("workers");
-    let _ = std::fs::create_dir_all(&target_workers);
+    let _ = create_dir_all(&target_workers);
     if let Some(root) = resource_root {
-        copy_dir_if_missing(&root.join("workers"), &target_workers);
-    } else if let Ok(cwd) = std::env::current_dir() {
+        if let Some(src) = resolve_resource_candidate(root, &["workers"]) {
+            copy_dir_if_missing(&src, &target_workers);
+            return;
+        }
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(src) = resolve_resource_candidate(exe_dir, &["workers"]) {
+                copy_dir_if_missing(&src, &target_workers);
+                return;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
         copy_dir_if_missing(&cwd.join("workers"), &target_workers);
     }
 }
@@ -387,9 +469,26 @@ fn spawn_sidecar(shared: SharedState) {
         (node_bin, entry, st.data_dir.clone(), port)
     };
 
+    let logs_dir = data_dir.join("logs");
+    let _ = create_dir_all(&logs_dir);
+    let sidecar_log_path = logs_dir.join("sidecar.log");
+    let stdout_cfg = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&sidecar_log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let stderr_cfg = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sidecar_log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
     let server_dir = server_entry.parent().unwrap_or_else(|| Path::new("."));
-    let spawned = Command::new(&node_bin)
-        .arg(&server_entry)
+    let mut cmd = Command::new(&node_bin);
+    cmd.arg(&server_entry)
         .current_dir(server_dir)
         .env("HOSTNAME", "127.0.0.1")
         .env("PORT", port.to_string())
@@ -397,9 +496,11 @@ fn spawn_sidecar(shared: SharedState) {
         .env("CORTEX_RUNTIME_MODE", "tauri_sidecar")
         .env("CORTEX_DATA_DIR", &data_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+    apply_no_window(&mut cmd);
+
+    let spawned = cmd.spawn();
 
     match spawned {
         Ok(child) => {
@@ -421,10 +522,28 @@ fn spawn_sidecar(shared: SharedState) {
         }
     }
 
-    // Health-check polling thread waiting for real /api/health HTTP 200
+    // Health-check polling thread waiting for real /api/health HTTP 200 (and detecting early crashes)
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
         while start.elapsed().as_millis() < SIDECAR_STARTUP_TIMEOUT_MS as u128 {
+            if let Ok(mut st) = shared.lock() {
+                if let Some(ref mut child) = st.sidecar_child {
+                    if let Ok(Some(exit_status)) = child.try_wait() {
+                        let tail = read_log_tail(&sidecar_log_path, 8);
+                        let msg = format!(
+                            "Bundled Node.js sidecar exited early with status {exit_status}."
+                        );
+                        st.sidecar_ready = false;
+                        st.sidecar_error = Some(match tail {
+                            Some(t) => format!("{msg}\n{t}"),
+                            None => msg.clone(),
+                        });
+                        st.log("sidecar", "error", &msg);
+                        return;
+                    }
+                }
+            }
+
             if let Ok((code, body)) = loopback_http_request(port, "GET", "/api/health", None, 1000) {
                 if code == 200 && body.contains("\"ok\":true") {
                     if let Ok(mut st) = shared.lock() {
@@ -440,10 +559,15 @@ fn spawn_sidecar(shared: SharedState) {
 
         if let Ok(mut st) = shared.lock() {
             if !st.sidecar_ready {
-                st.sidecar_error = Some(format!(
+                let tail = read_log_tail(&sidecar_log_path, 8);
+                let msg = format!(
                     "Timed out after {}s waiting for http://127.0.0.1:{port}/api/health.",
                     SIDECAR_STARTUP_TIMEOUT_MS / 1000
-                ));
+                );
+                st.sidecar_error = Some(match tail {
+                    Some(t) => format!("{msg}\n{t}"),
+                    None => msg,
+                });
                 st.log("sidecar", "error", "Health check timed out.");
             }
         }
@@ -604,14 +728,17 @@ fn cortex_get_sidecar_status(state: State<'_, SharedState>) -> SidecarStatusSnap
     } else {
         (false, None)
     };
-    let tail = st
+    let mut tail_parts: Vec<String> = st
         .logs
         .iter()
         .rev()
         .take(5)
         .map(|l| format!("[{}] {}", l.service, l.message))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    if let Some(file_tail) = read_log_tail(&st.data_dir.join("logs").join("sidecar.log"), 6) {
+        tail_parts.push(format!("--- sidecar.log ---\n{file_tail}"));
+    }
+    let tail = tail_parts.join("\n");
 
     SidecarStatusSnapshot {
         running,
@@ -790,13 +917,15 @@ fn start_ollama(state: State<'_, SharedState>) -> Result<CommandOutcome, String>
             detail: None,
         });
     }
-    match Command::new("ollama")
+    let mut ollama_cmd = Command::new("ollama");
+    ollama_cmd
         .arg("serve")
         .env("OLLAMA_HOST", "127.0.0.1:11434")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    apply_no_window(&mut ollama_cmd);
+    match ollama_cmd.spawn()
     {
         Ok(child) => {
             let pid = child.id();
@@ -847,15 +976,17 @@ fn start_minecraft_worker(state: State<'_, SharedState>) -> Result<CommandOutcom
         }
     }
     let node_bin = resolve_node_binary(&st.resource_root);
-    match Command::new(&node_bin)
+    let mut mc_cmd = Command::new(&node_bin);
+    mc_cmd
         .arg(&script)
         .env("CORTEX_DATA_DIR", &st.data_dir)
         .env("MC_WORKER_HOST", "127.0.0.1")
         .env("MC_WORKER_PORT", "4101")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    apply_no_window(&mut mc_cmd);
+    match mc_cmd.spawn()
     {
         Ok(child) => {
             let pid = child.id();
@@ -906,15 +1037,17 @@ fn start_learning_worker(state: State<'_, SharedState>) -> Result<CommandOutcome
     } else {
         PathBuf::from(if cfg!(target_os = "windows") { "python" } else { "python3" })
     };
-    match Command::new(&python_bin)
+    let mut rl_cmd = Command::new(&python_bin);
+    rl_cmd
         .arg(&script)
         .env("CORTEX_DATA_DIR", &st.data_dir)
         .env("RL_WORKER_HOST", "127.0.0.1")
         .env("RL_WORKER_PORT", "4102")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    apply_no_window(&mut rl_cmd);
+    match rl_cmd.spawn()
     {
         Ok(child) => {
             let pid = child.id();
@@ -1016,6 +1149,19 @@ fn emergency_stop(state: State<'_, SharedState>) -> CommandOutcome {
         message: "Emergency Stop engaged. All Cortex-managed workers halted immediately.".to_string(),
         detail: None,
     }
+}
+
+#[tauri::command]
+fn reset_emergency_stop(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    let res = proxy_training_control(&shared, "reset_emergency", None);
+    if res.ok {
+        if let Ok(mut st) = shared.lock() {
+            st.emergency_locked = false;
+            st.log("orchestrator", "info", "Emergency Stop latch cleared in native backend.");
+        }
+    }
+    res
 }
 
 #[tauri::command]
@@ -1152,6 +1298,7 @@ fn main() {
             resume_cortex,
             stop_cortex,
             emergency_stop,
+            reset_emergency_stop,
             cortex_ollama_probe,
             cortex_install_runtime_winget,
             cortex_db_exec,

@@ -14,11 +14,33 @@ export interface ReleaseInfo {
   sizeLabel: string | null;
   signed: boolean;
   published: boolean;
+  privateRepo?: boolean;
   source: 'env' | 'metadata_api' | 'github_api' | 'none';
   unavailableReason: string | null;
   releaseNotes: string[];
   workflowPath: string;
 }
+
+export const RELEASE_ASSET_MAP = {
+  installer: {
+    filename: 'Project-Cortex-Setup-x64.exe',
+    contentType: 'application/vnd.microsoft.portable-executable',
+  },
+  portable: {
+    filename: 'Project-Cortex-Portable-x64.zip',
+    contentType: 'application/zip',
+  },
+  checksum: {
+    filename: 'Project-Cortex-Setup-x64.exe.sha256',
+    contentType: 'text/plain; charset=utf-8',
+  },
+  'portable-checksum': {
+    filename: 'Project-Cortex-Portable-x64.zip.sha256',
+    contentType: 'text/plain; charset=utf-8',
+  },
+} as const;
+
+export type ReleaseAssetKey = keyof typeof RELEASE_ASSET_MAP;
 
 export const CURRENT_APP_VERSION = '0.5.0';
 
@@ -87,6 +109,52 @@ export function validateChecksumUrl(raw: string | undefined | null): string | nu
   }
 }
 
+export function validateProxyAssetPath(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const allowed = new Set([
+    '/api/release/download/installer',
+    '/api/release/download/portable',
+    '/api/release/download/checksum',
+    '/api/release/download/portable-checksum',
+  ]);
+  return allowed.has(trimmed) ? trimmed : null;
+}
+
+export function validateExternalHttpsMetadataUrl(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('OWNER/REPOSITORY') || trimmed.includes('example.com')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '169.254.169.254' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function parseSha256Text(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const match = raw.match(/\b([a-fA-F0-9]{64})\b/);
+  return match ? match[1].toLowerCase() : null;
+}
+
 export function verifySha256Match(expected: string, actual: string): boolean {
   const normA = expected.trim().toLowerCase();
   const normB = actual.trim().toLowerCase();
@@ -108,6 +176,8 @@ export function getClientReleaseInfo(): ReleaseInfo {
   );
   const expectedSha256 =
     process.env.NEXT_PUBLIC_CORTEX_SHA256?.trim().toLowerCase() || null;
+  const portableSha256 =
+    process.env.NEXT_PUBLIC_CORTEX_PORTABLE_SHA256?.trim().toLowerCase() || null;
   const sizeLabel =
     process.env.NEXT_PUBLIC_CORTEX_INSTALLER_SIZE?.trim() || null;
   const signed = process.env.NEXT_PUBLIC_CORTEX_INSTALLER_SIGNED === 'true';
@@ -122,7 +192,8 @@ export function getClientReleaseInfo(): ReleaseInfo {
     minimumWindows: 'Windows 11 64-bit (WebView2 preinstalled, Node.js bundled)',
     installerUrl,
     portableUrl,
-    portableSha256: null,
+    portableSha256:
+      portableSha256 && /^[a-f0-9]{64}$/.test(portableSha256) ? portableSha256 : null,
     portableSizeBytes: null,
     checksumUrl,
     expectedSha256:
@@ -131,6 +202,7 @@ export function getClientReleaseInfo(): ReleaseInfo {
     sizeLabel,
     signed,
     published,
+    privateRepo: false,
     source: published ? 'env' : 'none',
     unavailableReason: published
       ? null

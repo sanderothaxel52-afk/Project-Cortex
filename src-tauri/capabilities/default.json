@@ -3,6 +3,9 @@
   "identifier": "default",
   "description": "Minimal local capability set for Project Cortex desktop window. No unrestricted shell or remote HTTP permissions.",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
   "permissions": [
     "core:default"
   ]

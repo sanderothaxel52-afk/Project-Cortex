@@ -47,6 +47,19 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Verify Tauri desktop icons exist
+        shell: pwsh
+        run: |
+          $required = @(
+            "src-tauri/icons/32x32.png",
+            "src-tauri/icons/128x128.png",
+            "src-tauri/icons/128x128@2x.png",
+            "src-tauri/icons/icon.ico"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required Tauri icon asset: $f" }
+          }
+
       - name: Install JavaScript dependencies (frozen bun.lock)
         run: bun install --frozen-lockfile
 
@@ -54,9 +67,9 @@ jobs:
         run: |
           bunx tsc --noEmit
           bun run lint
-          bunx tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
+          bun test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
 
-      - name: Verify Tauri config matches release tag
+      - name: Verify Tauri config and Cargo.toml match release tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
@@ -65,6 +78,10 @@ jobs:
           if ($conf.version -ne $tagVersion) {
             throw "Version mismatch: git tag is $tagVersion but src-tauri/tauri.conf.json is $($conf.version)."
           }
+          $cargo = Get-Content -Raw src-tauri/Cargo.toml
+          if ($cargo -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($tagVersion) + '"\s*$')) {
+            throw "Version mismatch: git tag is $tagVersion but src-tauri/Cargo.toml does not match."
+          }
 
       - name: Build Next.js standalone production server
         run: bun run build
@@ -72,24 +89,78 @@ jobs:
       - name: Stage sidecar resources (standalone + static + public + workers)
         run: node scripts/prepare-sidecar.mjs
 
-      - name: Bundle Windows x64 Node.js runtime into resources/runtime/node.exe
+      - name: Bundle and verify Windows x64 Node.js runtime into resources/runtime/node.exe
         shell: pwsh
         run: |
           $runtimeDir = "src-tauri/resources/runtime"
           New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-          $zipUrl = "https://nodejs.org/dist/v$($env:NODE_RUNTIME_VERSION)/node-v$($env:NODE_RUNTIME_VERSION)-win-x64.zip"
-          $zipPath = Join-Path $env:RUNNER_TEMP "node-win-x64.zip"
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath (Join-Path $env:RUNNER_TEMP "node-extract") -Force
-          $nodeExe = Join-Path $env:RUNNER_TEMP "node-extract/node-v$($env:NODE_RUNTIME_VERSION)-win-x64/node.exe"
+          $ver = $env:NODE_RUNTIME_VERSION
+          $zipName = "node-v$ver-win-x64.zip"
+          $baseUrl = "https://nodejs.org/dist/v$ver"
+          $zipPath = Join-Path $env:RUNNER_TEMP $zipName
+          $sumsPath = Join-Path $env:RUNNER_TEMP "SHASUMS256.txt"
+
+          Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$baseUrl/SHASUMS256.txt" -OutFile $sumsPath
+
+          $sumLine = Get-Content $sumsPath | Where-Object { $_ -match ("\s+" + [regex]::Escape($zipName) + "$") } | Select-Object -First 1
+          if (-not $sumLine) { throw "Could not find checksum for $zipName in SHASUMS256.txt" }
+          $expectedHash = ($sumLine -split '\s+')[0].ToLower()
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
+          if ($actualHash -ne $expectedHash) {
+            throw "Node.js archive checksum mismatch! Expected $expectedHash, got $actualHash."
+          }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP "node-extract"
+          Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $nodeExe = Join-Path $extractDir "node-v$ver-win-x64/node.exe"
+          if (-not (Test-Path $nodeExe)) { throw "node.exe missing after extracting $zipName" }
           Copy-Item -Path $nodeExe -Destination (Join-Path $runtimeDir "node.exe") -Force
           Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item $sumsPath -Force -ErrorAction SilentlyContinue
+
+      - name: Verify complete sidecar payload before Tauri build
+        run: node scripts/prepare-sidecar.mjs --verify-only --require-node
 
       - name: Install Tauri CLI v2
         run: cargo install tauri-cli --version "^2" --locked
 
       - name: Build Tauri 2 Windows x64 NSIS installer
         run: cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Optional Authenticode signing of executable and installer (only if cert secrets exist)
+        id: sign
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $nsisDir = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $found) { throw "NSIS installer not found in $nsisDir" }
+          $appExe = "src-tauri/target/x86_64-pc-windows-msvc/release/project-cortex.exe"
+          if (-not (Test-Path $appExe)) { throw "Compiled Tauri binary not found at $appExe" }
+
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Host "No code-signing certificate configured. Artifacts remain UNSIGNED."
+            "signed=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "cortex-signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            throw "signtool.exe not found on Windows runner."
+          }
+
+          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $appExe
+          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $found.FullName
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          "signed=true" >> $env:GITHUB_OUTPUT
 
       - name: Prepare NSIS installer & Portable ZIP packages
         id: pack
@@ -106,6 +177,7 @@ jobs:
 
           # Assemble self-contained Portable ZIP package
           $portableStage = Join-Path $env:RUNNER_TEMP "cortex-portable"
+          Remove-Item $portableStage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
           Copy-Item -Path "src-tauri/target/x86_64-pc-windows-msvc/release/project-cortex.exe" -Destination (Join-Path $portableStage "Project-Cortex.exe") -Force
           Copy-Item -Path "src-tauri/resources/*" -Destination $portableStage -Recurse -Force
@@ -131,31 +203,7 @@ jobs:
           "portable_path=$portableZipDest" >> $env:GITHUB_OUTPUT
           "portable_bytes=$((Get-Item $portableZipDest).Length)" >> $env:GITHUB_OUTPUT
 
-      - name: Optional Authenticode signing (only if certificate secrets exist)
-        id: sign
-        env:
-          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
-            Write-Host "No code-signing certificate configured. Artifacts remain UNSIGNED."
-            "signed=false" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          $pfxPath = Join-Path $env:RUNNER_TEMP "cortex-signing.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
-            Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) {
-            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
-            throw "signtool.exe not found on Windows runner."
-          }
-          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "${{ steps.pack.outputs.installer_path }}"
-          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
-          "signed=true" >> $env:GITHUB_OUTPUT
-
-      - name: Generate SHA-256 checksums and release-metadata.json
+      - name: Generate SHA-256 checksums and release-metadata.json (UTF-8 no BOM)
         shell: pwsh
         run: |
           $conf = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
@@ -164,8 +212,8 @@ jobs:
           $instHash = (Get-FileHash -Algorithm SHA256 -Path $inst).Hash.ToLower()
           $portHash = (Get-FileHash -Algorithm SHA256 -Path $port).Hash.ToLower()
 
-          "$instHash  $env:TAURI_INSTALLER_NAME" | Out-File -FilePath "dist-release/$env:TAURI_INSTALLER_NAME.sha256" -Encoding ascii
-          "$portHash  $env:PORTABLE_ZIP_NAME" | Out-File -FilePath "dist-release/$env:PORTABLE_ZIP_NAME.sha256" -Encoding ascii
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist-release/$env:TAURI_INSTALLER_NAME.sha256"), "$instHash  $env:TAURI_INSTALLER_NAME`n", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist-release/$env:PORTABLE_ZIP_NAME.sha256"), "$portHash  $env:PORTABLE_ZIP_NAME`n", [System.Text.UTF8Encoding]::new($false))
 
           $repo = "${{ github.repository }}"
           $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v$($conf.version)" }
@@ -182,10 +230,12 @@ jobs:
             releaseNotes = @(
               "Project Cortex $tag Windows x64 desktop build with bundled Node.js sidecar and Next.js standalone backend.",
               "Includes bundled Minecraft (Mineflayer) and Python RL worker sources.",
+              "Ollama, Minecraft npm dependencies, and Python RL packages are optional and NOT bundled.",
               "Verify SHA-256 checksum before installing."
             )
           }
-          $meta | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist-release/release-metadata.json" -Encoding utf8
+          $json = $meta | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist-release/release-metadata.json"), $json, [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload build artifacts (retained even if release publish is skipped)
         uses: actions/upload-artifact@v4
@@ -206,15 +256,18 @@ jobs:
           }
 
       - name: Publish versioned GitHub Release assets
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" `
+          $conf = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v$($conf.version)" }
+          gh release create $tag `
             "dist-release/$env:TAURI_INSTALLER_NAME" `
             "dist-release/$env:TAURI_INSTALLER_NAME.sha256" `
             "dist-release/$env:PORTABLE_ZIP_NAME" `
             "dist-release/$env:PORTABLE_ZIP_NAME.sha256" `
             "dist-release/release-metadata.json" `
-            --title "Project Cortex ${{ github.ref_name }}" `
+            --title "Project Cortex $tag" `
             --generate-notes

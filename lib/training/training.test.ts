@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   formatFileSizeBytes,
   getClientReleaseInfo,
+  parseSha256Text,
+  validateExternalHttpsMetadataUrl,
   validateInstallerReleaseUrl,
   validatePortableZipUrl,
+  validateProxyAssetPath,
   validateRemoteReleaseMetadata,
   verifySha256Match,
 } from '../release/manifest.ts';
@@ -113,6 +116,22 @@ describe('release manifest verification', () => {
     assert.equal(verifySha256Match(a, b), true);
     assert.equal(verifySha256Match(a, c), false);
     assert.equal(verifySha256Match('not-a-hash', a), false);
+    assert.equal(parseSha256Text(`${b}  Project-Cortex-Setup-x64.exe`), a);
+    assert.equal(parseSha256Text('no hash present'), null);
+  });
+
+  it('allowlists private release proxy paths and blocks internal metadata SSRF hosts', () => {
+    assert.equal(validateProxyAssetPath('/api/release/download/installer'), '/api/release/download/installer');
+    assert.equal(validateProxyAssetPath('/api/release/download/portable'), '/api/release/download/portable');
+    assert.equal(validateProxyAssetPath('/api/release/download/../../etc/passwd'), null);
+    assert.equal(validateProxyAssetPath('https://evil.example/a.exe'), null);
+    assert.equal(validateExternalHttpsMetadataUrl('https://127.0.0.1/meta.json'), null);
+    assert.equal(validateExternalHttpsMetadataUrl('https://169.254.169.254/latest/meta-data'), null);
+    assert.equal(validateExternalHttpsMetadataUrl('http://github.com/org/repo/releases/latest/download/release-metadata.json'), null);
+    assert.equal(
+      validateExternalHttpsMetadataUrl('https://github.com/sanderothaxel52-afk/Project-Cortex/releases/latest/download/release-metadata.json'),
+      'https://github.com/sanderothaxel52-afk/Project-Cortex/releases/latest/download/release-metadata.json',
+    );
   });
 });
 

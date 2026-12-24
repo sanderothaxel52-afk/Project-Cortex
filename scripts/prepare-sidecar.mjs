@@ -2,10 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Deterministic staging script for Option A (Tauri 2 + bundled Node.js sidecar running Next.js standalone).
- * Copies Next.js standalone server, static assets, public assets, bundled worker sources, and default config
- * into src-tauri/resources/ so NSIS and Portable ZIP builds include everything cleanly.
+ * Deterministic staging & verification script for Option A
+ * (Tauri 2 + bundled Node.js sidecar running Next.js standalone).
+ *
+ * Usage:
+ *   node scripts/prepare-sidecar.mjs
+ *   node scripts/prepare-sidecar.mjs --verify
+ *   node scripts/prepare-sidecar.mjs --verify-only --require-node
  */
+
+const args = new Set(process.argv.slice(2));
+const verifyOnly = args.has('--verify-only');
+const requireNodeBinary = args.has('--require-node');
 
 const root = process.cwd();
 const standaloneDir = path.join(root, '.next', 'standalone');
@@ -29,6 +37,56 @@ function copyIfExists(src, dst) {
   }
   fs.cpSync(src, dst, { recursive: true, force: true });
   return true;
+}
+
+function verifyStagedSidecar() {
+  const requiredFiles = [
+    path.join(serverTarget, 'server.js'),
+    path.join(serverTarget, '.next', 'static'),
+    path.join(workersTarget, 'minecraft', 'worker.js'),
+    path.join(workersTarget, 'learning', 'worker.py'),
+    path.join(configTarget, 'default-runtime.json'),
+  ];
+
+  if (fs.existsSync(publicDir)) {
+    requiredFiles.push(path.join(serverTarget, 'public'));
+  }
+
+  if (requireNodeBinary) {
+    const nodeName = process.platform === 'win32' ? 'node.exe' : 'node';
+    requiredFiles.push(path.join(runtimeTarget, nodeName));
+  }
+
+  const missing = requiredFiles.filter((p) => !fs.existsSync(p));
+  if (missing.length > 0) {
+    console.error('[prepare-sidecar] Verification FAILED — missing required staged paths:');
+    for (const m of missing) {
+      console.error(`  - ${path.relative(root, m)}`);
+    }
+    process.exit(1);
+  }
+
+  const forbidden = ['.cortex-data', '.env', '.env.local', '.env.development.local', '.env.production.local'];
+  const leaked = forbidden
+    .map((entry) => path.join(serverTarget, entry))
+    .filter((p) => fs.existsSync(p));
+  if (leaked.length > 0) {
+    console.error('[prepare-sidecar] Verification FAILED — forbidden local files leaked into staged server:');
+    for (const l of leaked) {
+      console.error(`  - ${path.relative(root, l)}`);
+    }
+    process.exit(1);
+  }
+
+  console.log('[prepare-sidecar] Verification PASSED:');
+  for (const reqPath of requiredFiles) {
+    console.log(`  OK  ${path.relative(root, reqPath)}`);
+  }
+}
+
+if (verifyOnly) {
+  verifyStagedSidecar();
+  process.exit(0);
 }
 
 if (!fs.existsSync(path.join(standaloneDir, 'server.js'))) {
@@ -58,7 +116,8 @@ for (const leakedEntry of ['.cortex-data', '.env', '.env.local', '.env.developme
 // Copy Next.js static assets into server/.next/static (required by standalone mode)
 const serverStaticTarget = path.join(serverTarget, '.next', 'static');
 if (!copyIfExists(staticDir, serverStaticTarget)) {
-  console.warn('[prepare-sidecar] Warning: .next/static not found.');
+  console.error('[prepare-sidecar] Error: .next/static not found.');
+  process.exit(1);
 }
 
 // Copy public assets into server/public
@@ -66,7 +125,8 @@ copyIfExists(publicDir, path.join(serverTarget, 'public'));
 
 // Bundle Minecraft & Python worker sources
 if (!copyIfExists(workersDir, workersTarget)) {
-  console.warn('[prepare-sidecar] Warning: workers/ directory not found.');
+  console.error('[prepare-sidecar] Error: workers/ directory not found.');
+  process.exit(1);
 }
 
 // Write default configuration template
@@ -97,4 +157,5 @@ if (process.platform === 'win32' && !fs.existsSync(nodeExePath)) {
   );
 }
 
+verifyStagedSidecar();
 console.log('[prepare-sidecar] Done.');

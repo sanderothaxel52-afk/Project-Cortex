@@ -2,28 +2,45 @@
 
 Project Cortex v`0.5.0` uses **Option A**: a Tauri 2 Windows desktop executable that spawns a **bundled Windows x64 Node.js runtime** running the packaged **Next.js standalone backend** exclusively on `127.0.0.1` (ephemeral free port). Users do **not** need to install Node.js separately.
 
+Ollama, Mineflayer npm dependencies (`workers/minecraft/node_modules`), and Python RL packages (`numpy`, `gymnasium`, `torch`) are **not** bundled in the installer and are installed separately/on demand.
+
 ## Automated Build via GitHub Actions (Recommended)
 
 The workflow at `.github/workflows/build-windows.yml` uses the repository's actual lockfile (`bun.lock`) on `windows-latest`:
 
-1. Push your repository to GitHub.
-2. Confirm `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml` match your release tag (currently `0.5.0`).
+1. Push your repository to GitHub (`https://github.com/sanderothaxel52-afk/Project-Cortex`).
+2. Confirm `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `package.json` match your release tag (currently `0.5.0`).
 3. Tag and push a release:
    ```powershell
    git tag v0.5.0
    git push origin v0.5.0
    ```
-4. The workflow runs TypeScript checks (`bunx tsc --noEmit`), ESLint, unit tests (`node:test`), builds the Next.js standalone server (`bun run build`), runs `node scripts/prepare-sidecar.mjs`, downloads and bundles Windows x64 `node.exe`, compiles the Tauri 2 NSIS installer (`Project-Cortex-Setup-x64.exe`), assembles the Portable ZIP (`Project-Cortex-Portable-x64.zip`), optionally signs if `WINDOWS_CERT_PFX_BASE64` + `WINDOWS_CERT_PASSWORD` secrets exist, emits `.sha256` checksums + `release-metadata.json`, uploads artifacts, and publishes a versioned GitHub Release without overwriting existing tags.
+   (Or trigger the workflow manually in GitHub Actions with `publish_release: true`.)
+4. The workflow runs:
+   - Icon asset check (`src-tauri/icons/*.png` and `icon.ico`)
+   - `bun install --frozen-lockfile`
+   - `bunx tsc --noEmit`
+   - `bun run lint`
+   - `bun test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts`
+   - `bun run build` (Next.js standalone output)
+   - `node scripts/prepare-sidecar.mjs` (strips `.cortex-data` and local `.env*` files)
+   - Downloads Windows x64 `node.exe` (`22.14.0`) and verifies its SHA-256 against `nodejs.org` `SHASUMS256.txt`
+   - `node scripts/prepare-sidecar.mjs --verify-only --require-node`
+   - `cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis`
+   - Optional Authenticode signing (only if `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` secrets exist)
+   - Assembles `Project-Cortex-Setup-x64.exe`, `Project-Cortex-Portable-x64.zip`, `.sha256` checksums, and UTF-8 (no BOM) `release-metadata.json`
+   - Uploads artifacts and publishes the versioned GitHub Release without overwriting existing tags.
 
-## Automatic Release Discovery in the Distribution UI
+## Release Discovery & Private GitHub Repositories
 
 The distribution panel calls `GET /api/release/latest`. Configure any one of these on your web host:
 
-- `CORTEX_RELEASE_METADATA_URL` — direct HTTPS URL to `release-metadata.json`
-- `CORTEX_GITHUB_REPO` — e.g. `my-org/project-cortex` (plus optional server-only `CORTEX_GITHUB_TOKEN` for private repositories — never put tokens in `NEXT_PUBLIC_` vars)
-- Or explicit fallback vars: `NEXT_PUBLIC_CORTEX_RELEASE_URL`, `NEXT_PUBLIC_CORTEX_PORTABLE_URL`, `NEXT_PUBLIC_CORTEX_SHA256`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIZE`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIGNED`
+- `CORTEX_GITHUB_REPO` — e.g. `sanderothaxel52-afk/Project-Cortex`
+- `CORTEX_GITHUB_TOKEN` — server-only fine-grained PAT with `Contents: Read` permission (required for private repositories; **never** exposed to browser JavaScript or prefixed with `NEXT_PUBLIC_`). When the repository is private, download buttons automatically stream through `/api/release/download/installer` and `/api/release/download/portable` on the server.
+- `CORTEX_RELEASE_METADATA_URL` — direct public HTTPS URL to `release-metadata.json`
+- Or explicit fallback vars: `NEXT_PUBLIC_CORTEX_RELEASE_URL`, `NEXT_PUBLIC_CORTEX_PORTABLE_URL`, `NEXT_PUBLIC_CORTEX_PORTABLE_SHA256`, `NEXT_PUBLIC_CORTEX_SHA256`, `NEXT_PUBLIC_CORTEX_SHA256_URL`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIZE`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIGNED`
 
-If none are published yet, both download buttons stay honestly disabled.
+If no installer release is published or accessible, both download buttons remain honestly disabled.
 
 ## Manual Local Build on Windows 11
 
@@ -38,18 +55,19 @@ Prerequisites:
 bun install --frozen-lockfile
 bunx tsc --noEmit
 bun run lint
-bunx tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
+bun test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
 bun run build
 node scripts/prepare-sidecar.mjs
+node scripts/prepare-sidecar.mjs --verify-only --require-node
 cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
 ## Windows 11 Verification Checklist
 
 1. Install `Project-Cortex-Setup-x64.exe` on a clean Windows 11 machine (without Node.js preinstalled).
-2. Verify Start Menu shortcut launches the splash screen, waits for `/api/health` on `127.0.0.1:<port>`, and loads the full UI.
-3. Verify `%APPDATA%\ProjectCortex\.cortex-data\cortex.db` is created and persists across restart and upgrade.
+2. Confirm the splash screen waits for `/api/health` on `127.0.0.1:<port>` and transitions into the full UI with no flashed console windows.
+3. Confirm `%APPDATA%\ProjectCortex\.cortex-data\cortex.db` and `logs\sidecar.log` are created and persist across restart and upgrade.
 4. Test with Ollama absent (honestly shows Offline / blocks `START TRAINING`) and with Ollama running (`127.0.0.1:11434`).
-5. Test Pause, Resume, Stop, and Emergency Stop (verify immediate latch and clean worker termination).
+5. Test Pause, Resume, Stop, Emergency Stop, and Emergency Reset (verify immediate latch and clean worker termination).
 6. Extract `Project-Cortex-Portable-x64.zip`, run `Launch-Portable.bat`, and confirm data stays isolated under `.\data\.cortex-data`.
 7. Uninstall installed build and confirm `%APPDATA%\ProjectCortex\.cortex-data` is preserved.

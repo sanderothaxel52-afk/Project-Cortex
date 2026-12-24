@@ -54,6 +54,7 @@ export const TAURI_IPC_COMMANDS = [
   { command: 'resume_cortex', service: 'Training controller', description: 'Proxies RESUME after verifying emergency lock is clear.' },
   { command: 'stop_cortex', service: 'Training controller', description: 'Stops autonomous loop and Cortex-managed workers while keeping external Ollama running.' },
   { command: 'emergency_stop', service: 'Safety guard', description: 'Immediately latches emergency stop, terminates Cortex-managed workers, and notifies backend.' },
+  { command: 'reset_emergency_stop', service: 'Safety guard', description: 'Clears the emergency stop latch after confirming reset with the local Next.js backend.' },
   { command: 'start_ollama', service: 'Model Service', description: 'Starts local Ollama on 127.0.0.1:11434 or reuses existing Cortex-managed PID.' },
   { command: 'start_minecraft_worker', service: 'Minecraft Worker', description: 'Provisions bundled worker source and launches Mineflayer worker on 127.0.0.1:4101.' },
   { command: 'start_learning_worker', service: 'Learning Service', description: 'Provisions bundled Python worker source and launches on 127.0.0.1:4102.' },
@@ -165,6 +166,9 @@ function buildBridge(runtime: 'web_local_preview' | 'tauri_desktop'): CortexPlat
       if (runtime === 'tauri_desktop' && command === 'emergency_stop') {
         await tauriInvoke('emergency_stop');
         return;
+      }
+      if (runtime === 'tauri_desktop' && command === 'reset') {
+        await tauriInvoke('reset_emergency_stop');
       }
       const res = await apiFetch('/api/cognitive/control', {
         method: 'POST',

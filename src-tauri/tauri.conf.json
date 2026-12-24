@@ -30,8 +30,17 @@
     "targets": ["nsis"],
     "shortDescription": "Fully local cognitive AI workbench and autonomous Minecraft agent.",
     "longDescription": "Project Cortex runs entirely offline using a bundled Node.js sidecar serving the local Next.js backend, SQLite storage, optional Ollama inference, and bundled Minecraft and Python learning worker sources. No LLM weights are bundled in the installer.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "resources": {
-      "resources/**/*": ""
+      "resources/server": "server",
+      "resources/runtime": "runtime",
+      "resources/workers": "workers",
+      "resources/configuration": "configuration"
     },
     "windows": {
       "allowDowngrades": false,

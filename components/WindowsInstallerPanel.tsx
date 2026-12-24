@@ -189,6 +189,11 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
                   ? `Available at ${release.checksumUrl}`
                   : 'Not published yet — verify after downloading via PowerShell: Get-FileHash -Algorithm SHA256 Project-Cortex-Setup-x64.exe')}
             </p>
+            {release.portableSha256 && (
+              <p className="mt-1 break-all font-mono text-[11px] text-[#98A6B8]">
+                Portable ZIP SHA-256: {release.portableSha256}
+              </p>
+            )}
             <p className="mt-1 text-[11px] text-[#6C7B8F]">
               Checksum verification confirms file integrity against the published build hash. Authenticode signature verification ({release.signed ? 'signed' : 'unsigned'}) separately confirms publisher identity in Windows SmartScreen.
             </p>

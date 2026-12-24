@@ -33,7 +33,8 @@ export function collectSystemMetrics(settings: CortexSettings): SystemMetrics {
     uptimeSeconds: Math.floor(os.uptime()),
     dataDirectory: getDataDirectory(),
     sqliteBytes: getSqliteFileSizeBytes(),
-    runtimeEnvironment: 'web_local_preview',
+    runtimeEnvironment:
+      process.env.CORTEX_RUNTIME_MODE === 'tauri_sidecar' ? 'tauri_desktop' : 'web_local_preview',
     offlineLockActive: settings.offlineLock,
     capturedAt: new Date().toISOString(),
   };
@@ -119,9 +120,15 @@ export async function buildServiceProbes(
     {
       id: 'tauri_ipc',
       name: 'Tauri 2 Native Host',
-      endpoint: 'IPC (Pending Phase 8)',
-      status: 'not_configured',
-      detail: 'Running in local browser workbench mode. Native bridge interface defined in lib/platform/bridge.ts.',
+      endpoint:
+        process.env.CORTEX_RUNTIME_MODE === 'tauri_sidecar'
+          ? 'IPC Active (Sidecar)'
+          : 'Web preview mode',
+      status: process.env.CORTEX_RUNTIME_MODE === 'tauri_sidecar' ? 'online' : 'not_configured',
+      detail:
+        process.env.CORTEX_RUNTIME_MODE === 'tauri_sidecar'
+          ? 'Running inside Tauri 2 desktop host via bundled Node.js sidecar on 127.0.0.1.'
+          : 'Running in browser workbench mode. Native bridge and Rust sidecar configured in src-tauri/.',
       latencyMs: null,
     },
   ];
