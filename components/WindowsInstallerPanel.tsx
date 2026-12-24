@@ -1,23 +1,55 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   FileText,
+  Package,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { getClientReleaseInfo } from '@/lib/release/manifest';
+import {
+  formatFileSizeBytes,
+  getClientReleaseInfo,
+  type ReleaseInfo,
+} from '@/lib/release/manifest';
 
 interface WindowsInstallerPanelProps {
   compact?: boolean;
 }
 
 export default function WindowsInstallerPanel({ compact = false }: WindowsInstallerPanelProps) {
-  const release = getClientReleaseInfo();
+  const [release, setRelease] = useState<ReleaseInfo>(() => getClientReleaseInfo());
   const [showNotes, setShowNotes] = useState(false);
+  const [copiedHash, setCopiedHash] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/release/latest', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: ReleaseInfo | null) => {
+        if (active && json) setRelease(json);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCopySha = async () => {
+    if (!release.expectedSha256) return;
+    try {
+      await navigator.clipboard.writeText(release.expectedSha256);
+      setCopiedHash(true);
+      setTimeout(() => setCopiedHash(false), 1800);
+    } catch {
+      setCopiedHash(false);
+    }
+  };
 
   return (
     <section className="rounded-lg border border-[#1E2836] bg-[#0F141C]">
@@ -51,12 +83,12 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
           </h2>
           <p className="text-xs text-[#98A6B8]">
             {release.published
-              ? `Official NSIS installer (${release.installerFilename}) · ${release.minimumWindows}. Large models and Python environments are installed separately inside Setup Center.`
+              ? `Official NSIS installer (${release.installerFilename}) · ${release.minimumWindows}.`
               : release.unavailableReason}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {release.published && release.installerUrl ? (
             <a
               href={release.installerUrl}
@@ -64,7 +96,7 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
               className="inline-flex items-center gap-2 rounded-md bg-[#10B981] px-4 py-2.5 text-xs font-semibold text-[#06110D] transition-colors hover:bg-[#34D399] whitespace-nowrap shrink-0"
             >
               <Download className="h-4 w-4" />
-              DOWNLOAD PROJECT CORTEX FOR WINDOWS
+              DOWNLOAD INSTALLER (.EXE)
             </a>
           ) : (
             <button
@@ -74,7 +106,28 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
               className="inline-flex cursor-not-allowed items-center gap-2 rounded-md border border-[#2B394D] bg-[#141B26] px-4 py-2.5 text-xs font-semibold text-[#6C7B8F] whitespace-nowrap shrink-0"
             >
               <Download className="h-4 w-4" />
-              DOWNLOAD PROJECT CORTEX FOR WINDOWS
+              DOWNLOAD INSTALLER (.EXE)
+            </button>
+          )}
+
+          {release.portableUrl ? (
+            <a
+              href={release.portableUrl}
+              download={release.portableFilename}
+              className="inline-flex items-center gap-2 rounded-md border border-[#22D3EE]/50 bg-[#22D3EE]/10 px-3.5 py-2.5 text-xs font-semibold text-[#22D3EE] transition-colors hover:bg-[#22D3EE]/20 whitespace-nowrap shrink-0"
+            >
+              <Package className="h-3.5 w-3.5" />
+              PORTABLE (.ZIP)
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Portable ZIP package is not published yet."
+              className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-md border border-[#2B394D] bg-[#141B26] px-3.5 py-2.5 text-xs font-semibold text-[#6C7B8F] whitespace-nowrap shrink-0"
+            >
+              <Package className="h-3.5 w-3.5" />
+              PORTABLE (.ZIP)
             </button>
           )}
 
@@ -107,15 +160,38 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
               <p className="mt-1 font-mono text-[#22D3EE]">{release.workflowPath}</p>
             </div>
             <div>
-              <p className="text-[#6C7B8F]">SHA-256 Verification</p>
+              <p className="text-[#6C7B8F]">Portable Size</p>
               <p className="mt-1 font-mono text-[#EEF2F7]">
-                {release.expectedSha256
-                  ? `${release.expectedSha256.slice(0, 16)}…`
-                  : release.checksumUrl
-                    ? 'Published in SHA256SUMS.txt'
-                    : 'Not published yet'}
+                {formatFileSizeBytes(release.portableSizeBytes) || 'Not published yet'}
               </p>
             </div>
+          </div>
+
+          <div className="border-t border-[#1E2836] pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold text-[#EEF2F7]">
+                Installer Integrity (SHA-256 Checksum)
+              </p>
+              {release.expectedSha256 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopySha()}
+                  className="inline-flex items-center gap-1 rounded border border-[#2B394D] px-2 py-1 font-mono text-[11px] text-[#22D3EE] hover:border-[#22D3EE]"
+                >
+                  {copiedHash ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedHash ? 'Copied' : 'Copy SHA-256'}
+                </button>
+              )}
+            </div>
+            <p className="mt-1.5 break-all font-mono text-[11px] text-[#98A6B8]">
+              {release.expectedSha256 ||
+                (release.checksumUrl
+                  ? `Available at ${release.checksumUrl}`
+                  : 'Not published yet — verify after downloading via PowerShell: Get-FileHash -Algorithm SHA256 Project-Cortex-Setup-x64.exe')}
+            </p>
+            <p className="mt-1 text-[11px] text-[#6C7B8F]">
+              Checksum verification confirms file integrity against the published build hash. Authenticode signature verification ({release.signed ? 'signed' : 'unsigned'}) separately confirms publisher identity in Windows SmartScreen.
+            </p>
           </div>
 
           <div className="border-t border-[#1E2836] pt-3">
@@ -133,7 +209,7 @@ export default function WindowsInstallerPanel({ compact = false }: WindowsInstal
           </div>
 
           <p className="border-t border-[#1E2836] pt-3 text-[11px] text-[#6C7B8F]">
-            Downloaded installers are never executed automatically. Windows retains full control over installation authorization and SmartScreen security prompts.
+            Downloaded files are never executed automatically. Windows retains full control over installation authorization and SmartScreen prompts.
           </p>
         </div>
       )}

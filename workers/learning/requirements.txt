@@ -1,0 +1,5 @@
+# Project Cortex isolated Python RL worker dependencies
+# Install inside workers/learning/.venv only
+torch>=2.3.0
+gymnasium>=0.29.1
+numpy>=1.26.4

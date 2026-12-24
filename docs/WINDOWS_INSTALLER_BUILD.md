@@ -1,101 +1,55 @@
-# Building the Project Cortex Windows 11 Installer
+# Building & Testing Project Cortex on Windows 11 (Option A: Tauri 2 + Bundled Node.js Sidecar)
 
-Project Cortex is designed to run completely locally on Windows 11 with no cloud APIs, telemetry, or bundled LLM weights. The web workbench runs directly via Node.js during development, while the `src-tauri/` crate packages the application into a native Windows 11 NSIS desktop installer.
-
-## Architectural Note
-
-The current workbench uses Next.js App Router API routes (`/api/*`) backed by Node 22's built-in `node:sqlite`. To ship a single desktop binary with Tauri 2:
-
-- The frontend UI (`components/` and `app/`) communicates through `lib/platform/bridge.ts`.
-- `src-tauri/src/main.rs` provides strictly allowlisted Rust IPC commands (no arbitrary shell execution, loopback-only URL validation, and a fixed `winget` allowlist for official runtimes).
-- User data lives in `%APPDATA%\ProjectCortex\` and is preserved across upgrades and repairs.
-- No AI model weights are bundled in the installer. Models are discovered from your local Ollama installation (`http://127.0.0.1:11434`) or downloaded from official Ollama library URLs only when you approve.
-
-## Windows 11 Build Prerequisites
-
-1. **Windows 11 (64-bit)** with WebView2 Runtime (preinstalled on Windows 11).
-2. **Visual Studio Build Tools 2022** with the **Desktop development with C++** workload.
-3. **Rust toolchain** (`rustup` stable MSVC target: `x86_64-pc-windows-msvc`).
-4. **Node.js 22 LTS** (`npm` included).
-5. **Tauri CLI v2**:
-   ```powershell
-   cargo install tauri-cli --version "^2"
-   ```
-
-## Step-by-Step Build Commands
-
-Run these commands in PowerShell from the repository root on Windows 11:
-
-```powershell
-# 1. Verify frontend dependencies and unit tests
-npm ci
-npx tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts
-
-# 2. Verify Rust toolchain and Windows target
-rustup target add x86_64-pc-windows-msvc
-cargo --version
-cargo tauri --version
-
-# 3. Export or bundle the frontend assets
-# Note: Next.js routes under /app/api/* require a local Node sidecar when packaged.
-# If exporting pure static UI assets for Tauri, configure Next.js static export
-# or run the Next.js standalone server as a localhost sidecar managed by Tauri.
-npm run build
-
-# 4. Build the Windows 11 NSIS desktop installer
-cargo tauri build --target x86_64-pc-windows-msvc
-```
+Project Cortex v`0.5.0` uses **Option A**: a Tauri 2 Windows desktop executable that spawns a **bundled Windows x64 Node.js runtime** running the packaged **Next.js standalone backend** exclusively on `127.0.0.1` (ephemeral free port). Users do **not** need to install Node.js separately.
 
 ## Automated Build via GitHub Actions (Recommended)
 
-A ready-to-run Windows 11 CI workflow is included at `.github/workflows/build-windows.yml`.
+The workflow at `.github/workflows/build-windows.yml` uses the repository's actual lockfile (`bun.lock`) on `windows-latest`:
 
 1. Push your repository to GitHub.
-2. Ensure `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml` share the target version (currently `0.4.0`).
-3. Create and push a matching version tag:
+2. Confirm `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml` match your release tag (currently `0.5.0`).
+3. Tag and push a release:
    ```powershell
-   git tag v0.4.0
-   git push origin v0.4.0
+   git tag v0.5.0
+   git push origin v0.5.0
    ```
-4. The Windows runner runs unit tests, lint, frontend build, builds the NSIS installer, normalizes the output to `Project-Cortex-Setup-x64.exe`, generates `SHA256SUMS.txt`, optionally signs if `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` secrets exist, uploads artifacts, and publishes a versioned GitHub Release (refusing to overwrite an existing tag).
-5. Set `NEXT_PUBLIC_CORTEX_RELEASE_URL` (and optional `NEXT_PUBLIC_CORTEX_SHA256_URL` / `NEXT_PUBLIC_CORTEX_SHA256` / `NEXT_PUBLIC_CORTEX_INSTALLER_SIGNED`) in the web deployment to enable the **DOWNLOAD PROJECT CORTEX FOR WINDOWS** button. Until configured, the button stays honestly disabled.
+4. The workflow runs TypeScript checks (`bunx tsc --noEmit`), ESLint, unit tests (`node:test`), builds the Next.js standalone server (`bun run build`), runs `node scripts/prepare-sidecar.mjs`, downloads and bundles Windows x64 `node.exe`, compiles the Tauri 2 NSIS installer (`Project-Cortex-Setup-x64.exe`), assembles the Portable ZIP (`Project-Cortex-Portable-x64.zip`), optionally signs if `WINDOWS_CERT_PFX_BASE64` + `WINDOWS_CERT_PASSWORD` secrets exist, emits `.sha256` checksums + `release-metadata.json`, uploads artifacts, and publishes a versioned GitHub Release without overwriting existing tags.
 
-## Output Installer Location (Local Build)
+## Automatic Release Discovery in the Distribution UI
 
-After `cargo tauri build` succeeds, the Windows NSIS installer is written to:
+The distribution panel calls `GET /api/release/latest`. Configure any one of these on your web host:
 
-```text
-src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\Project Cortex_0.4.0_x64-setup.exe
+- `CORTEX_RELEASE_METADATA_URL` — direct HTTPS URL to `release-metadata.json`
+- `CORTEX_GITHUB_REPO` — e.g. `my-org/project-cortex` (plus optional server-only `CORTEX_GITHUB_TOKEN` for private repositories — never put tokens in `NEXT_PUBLIC_` vars)
+- Or explicit fallback vars: `NEXT_PUBLIC_CORTEX_RELEASE_URL`, `NEXT_PUBLIC_CORTEX_PORTABLE_URL`, `NEXT_PUBLIC_CORTEX_SHA256`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIZE`, `NEXT_PUBLIC_CORTEX_INSTALLER_SIGNED`
+
+If none are published yet, both download buttons stay honestly disabled.
+
+## Manual Local Build on Windows 11
+
+Prerequisites:
+- Windows 11 (64-bit) with WebView2 Runtime
+- Visual Studio Build Tools 2022 (**Desktop development with C++**)
+- Rust stable MSVC (`rustup target add x86_64-pc-windows-msvc`)
+- Bun (`https://bun.sh`) + Node.js 22 LTS
+- Tauri CLI v2 (`cargo install tauri-cli --version "^2" --locked`)
+
+```powershell
+bun install --frozen-lockfile
+bunx tsc --noEmit
+bun run lint
+bunx tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
+bun run build
+node scripts/prepare-sidecar.mjs
+cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
-GitHub Actions normalizes and publishes this asset as `Project-Cortex-Setup-x64.exe` alongside `SHA256SUMS.txt`.
+## Windows 11 Verification Checklist
 
-## Official Local Runtimes Installed by the Native Setup Center
-
-| Component | Source | Package ID (`winget`) | Required |
-| --- | --- | --- | --- |
-| Ollama for Windows | https://ollama.com/download/windows | `Ollama.Ollama` | Core |
-| Node.js LTS | https://nodejs.org/en/download | `OpenJS.NodeJS.LTS` | Core |
-| Python 3.12 | https://www.python.org/downloads/windows/ | `Python.Python.3.12` | Optional (RL worker) |
-| Git for Windows | https://git-scm.com/download/win | `Git.Git` | Optional |
-
-## Post-Install Local Data Layout
-
-All user records, memories, backups, worker manifests, and setup logs remain strictly local under:
-
-```text
-%APPDATA%\ProjectCortex\
-  cortex.db
-  backups\
-  configuration\cortex-runtime.json
-  logs\
-  workers\minecraft\package.json
-  workers\learning\requirements.txt
-```
-
-## Security & Upgrade Guarantees
-
-- **Zero unrestricted shell execution**: Only hardcoded binaries (`ollama`, `node`, `npm`, `python`, `git`, `java`) and allowlisted `winget` package IDs are invoked.
-- **Loopback-only CSP & endpoint validation**: Non-loopback URLs are rejected before any request is attempted.
-- **Preserved user data**: `allowDowngrades: false` and user-scoped NSIS installation preserve `%APPDATA%\ProjectCortex\` across upgrades.
-- **No silent cloud fallback**: If Ollama is missing or offline, Project Cortex stays offline and reports the exact status honestly.
+1. Install `Project-Cortex-Setup-x64.exe` on a clean Windows 11 machine (without Node.js preinstalled).
+2. Verify Start Menu shortcut launches the splash screen, waits for `/api/health` on `127.0.0.1:<port>`, and loads the full UI.
+3. Verify `%APPDATA%\ProjectCortex\.cortex-data\cortex.db` is created and persists across restart and upgrade.
+4. Test with Ollama absent (honestly shows Offline / blocks `START TRAINING`) and with Ollama running (`127.0.0.1:11434`).
+5. Test Pause, Resume, Stop, and Emergency Stop (verify immediate latch and clean worker termination).
+6. Extract `Project-Cortex-Portable-x64.zip`, run `Launch-Portable.bat`, and confirm data stays isolated under `.\data\.cortex-data`.
+7. Uninstall installed build and confirm `%APPDATA%\ProjectCortex\.cortex-data` is preserved.

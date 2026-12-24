@@ -1,4 +1,4 @@
-name: Build Windows Installer
+name: Build Windows Installer & Portable ZIP
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Publish installer as a versioned GitHub Release'
+        description: 'Publish artifacts as a versioned GitHub Release'
         required: false
         type: boolean
         default: false
@@ -20,16 +20,22 @@ jobs:
     runs-on: windows-latest
     env:
       TAURI_INSTALLER_NAME: Project-Cortex-Setup-x64.exe
+      PORTABLE_ZIP_NAME: Project-Cortex-Portable-x64.zip
+      NODE_RUNTIME_VERSION: '22.14.0'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Bun (matches repository bun.lock)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Setup Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install Rust toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -41,60 +47,99 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install JavaScript dependencies (frozen bun.lock)
+        run: bun install --frozen-lockfile
 
-      - name: Run unit tests
-        run: npx --yes tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
-
-      - name: Lint and build production frontend
+      - name: Run TypeScript check, lint, and unit tests
         run: |
-          npm run lint
-          npm run build
+          bunx tsc --noEmit
+          bun run lint
+          bunx tsx --test lib/cognitive/controller.test.ts lib/setup/setup.test.ts lib/training/training.test.ts
 
-      - name: Verify Tauri config version matches package tag
+      - name: Verify Tauri config matches release tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $tagVersion = "${{ github.ref_name }}".TrimStart('v')
           $conf = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
           if ($conf.version -ne $tagVersion) {
-            throw "Version mismatch: git tag is $tagVersion but src-tauri/tauri.conf.json is $($conf.version). Update version before releasing."
+            throw "Version mismatch: git tag is $tagVersion but src-tauri/tauri.conf.json is $($conf.version)."
           }
+
+      - name: Build Next.js standalone production server
+        run: bun run build
+
+      - name: Stage sidecar resources (standalone + static + public + workers)
+        run: node scripts/prepare-sidecar.mjs
+
+      - name: Bundle Windows x64 Node.js runtime into resources/runtime/node.exe
+        shell: pwsh
+        run: |
+          $runtimeDir = "src-tauri/resources/runtime"
+          New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+          $zipUrl = "https://nodejs.org/dist/v$($env:NODE_RUNTIME_VERSION)/node-v$($env:NODE_RUNTIME_VERSION)-win-x64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "node-win-x64.zip"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath (Join-Path $env:RUNNER_TEMP "node-extract") -Force
+          $nodeExe = Join-Path $env:RUNNER_TEMP "node-extract/node-v$($env:NODE_RUNTIME_VERSION)-win-x64/node.exe"
+          Copy-Item -Path $nodeExe -Destination (Join-Path $runtimeDir "node.exe") -Force
+          Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
 
       - name: Install Tauri CLI v2
         run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Build Windows x64 NSIS installer
+      - name: Build Tauri 2 Windows x64 NSIS installer
         run: cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
 
-      - name: Locate and normalize installer filename
-        id: locate
+      - name: Prepare NSIS installer & Portable ZIP packages
+        id: pack
         shell: pwsh
         run: |
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
           $nsisDir = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
           $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
-          if (-not $found) {
-            throw "NSIS installer not found in $nsisDir"
-          }
-          $dest = Join-Path $nsisDir $env:TAURI_INSTALLER_NAME
-          if ($found.FullName -ne (Resolve-Path $dest -ErrorAction SilentlyContinue)) {
-            Copy-Item -Path $found.FullName -Destination $dest -Force
-          }
-          if (-not (Test-Path $dest)) {
-            throw "Expected installer missing at $dest"
-          }
-          "installer_path=$dest" >> $env:GITHUB_OUTPUT
-          "installer_bytes=$((Get-Item $dest).Length)" >> $env:GITHUB_OUTPUT
+          if (-not $found) { throw "NSIS installer not found in $nsisDir" }
+          $installerDest = Join-Path $outDir $env:TAURI_INSTALLER_NAME
+          Copy-Item -Path $found.FullName -Destination $installerDest -Force
+
+          # Assemble self-contained Portable ZIP package
+          $portableStage = Join-Path $env:RUNNER_TEMP "cortex-portable"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item -Path "src-tauri/target/x86_64-pc-windows-msvc/release/project-cortex.exe" -Destination (Join-Path $portableStage "Project-Cortex.exe") -Force
+          Copy-Item -Path "src-tauri/resources/*" -Destination $portableStage -Recurse -Force
+          "portable=true" | Out-File -FilePath (Join-Path $portableStage "PORTABLE_MODE") -Encoding ascii
+          New-Item -ItemType Directory -Force -Path (Join-Path $portableStage "data") | Out-Null
+          @"
+          @echo off
+          cd /d "%~dp0"
+          start "" "%~dp0Project-Cortex.exe"
+          "@ | Out-File -FilePath (Join-Path $portableStage "Launch-Portable.bat") -Encoding ascii
+          @"
+          Project Cortex Portable Edition (Windows x64)
+          1. Run Launch-Portable.bat (or Project-Cortex.exe).
+          2. All data stays isolated in .\data\.cortex-data (never touches an installed copy).
+          3. Node.js is bundled. Ollama is optional and installed separately from https://ollama.com/download/windows.
+          "@ | Out-File -FilePath (Join-Path $portableStage "README-PORTABLE.txt") -Encoding ascii
+
+          $portableZipDest = Join-Path $outDir $env:PORTABLE_ZIP_NAME
+          Compress-Archive -Path "$portableStage/*" -DestinationPath $portableZipDest -Force
+
+          "installer_path=$installerDest" >> $env:GITHUB_OUTPUT
+          "installer_bytes=$((Get-Item $installerDest).Length)" >> $env:GITHUB_OUTPUT
+          "portable_path=$portableZipDest" >> $env:GITHUB_OUTPUT
+          "portable_bytes=$((Get-Item $portableZipDest).Length)" >> $env:GITHUB_OUTPUT
 
       - name: Optional Authenticode signing (only if certificate secrets exist)
+        id: sign
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
-            Write-Host "No code-signing certificate configured. Installer remains UNSIGNED."
+            Write-Host "No code-signing certificate configured. Artifacts remain UNSIGNED."
             "signed=false" >> $env:GITHUB_OUTPUT
             exit 0
           }
@@ -106,29 +151,50 @@ jobs:
             Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
             throw "signtool.exe not found on Windows runner."
           }
-          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "${{ steps.locate.outputs.installer_path }}"
+          & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "${{ steps.pack.outputs.installer_path }}"
           Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
-          Write-Host "Authenticode signing completed."
           "signed=true" >> $env:GITHUB_OUTPUT
 
-      - name: Generate SHA-256 checksum
+      - name: Generate SHA-256 checksums and release-metadata.json
         shell: pwsh
         run: |
-          $installer = "${{ steps.locate.outputs.installer_path }}"
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLower()
-          "$hash  $env:TAURI_INSTALLER_NAME" | Out-File -FilePath "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/SHA256SUMS.txt" -Encoding ascii
-          Write-Host "SHA256: $hash"
+          $conf = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $inst = "${{ steps.pack.outputs.installer_path }}"
+          $port = "${{ steps.pack.outputs.portable_path }}"
+          $instHash = (Get-FileHash -Algorithm SHA256 -Path $inst).Hash.ToLower()
+          $portHash = (Get-FileHash -Algorithm SHA256 -Path $port).Hash.ToLower()
 
-      - name: Upload installer build artifacts
+          "$instHash  $env:TAURI_INSTALLER_NAME" | Out-File -FilePath "dist-release/$env:TAURI_INSTALLER_NAME.sha256" -Encoding ascii
+          "$portHash  $env:PORTABLE_ZIP_NAME" | Out-File -FilePath "dist-release/$env:PORTABLE_ZIP_NAME.sha256" -Encoding ascii
+
+          $repo = "${{ github.repository }}"
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v$($conf.version)" }
+          $meta = [ordered]@{
+            version = $conf.version
+            installerUrl = "https://github.com/$repo/releases/download/$tag/$env:TAURI_INSTALLER_NAME"
+            sha256 = $instHash
+            sizeBytes = [int64]"${{ steps.pack.outputs.installer_bytes }}"
+            portableUrl = "https://github.com/$repo/releases/download/$tag/$env:PORTABLE_ZIP_NAME"
+            portableSha256 = $portHash
+            portableSizeBytes = [int64]"${{ steps.pack.outputs.portable_bytes }}"
+            architecture = "Windows x64 (NSIS + Portable ZIP)"
+            signed = ("${{ steps.sign.outputs.signed }}" -eq "true")
+            releaseNotes = @(
+              "Project Cortex $tag Windows x64 desktop build with bundled Node.js sidecar and Next.js standalone backend.",
+              "Includes bundled Minecraft (Mineflayer) and Python RL worker sources.",
+              "Verify SHA-256 checksum before installing."
+            )
+          }
+          $meta | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist-release/release-metadata.json" -Encoding utf8
+
+      - name: Upload build artifacts (retained even if release publish is skipped)
         uses: actions/upload-artifact@v4
         with:
-          name: project-cortex-windows-x64-nsis
-          path: |
-            ${{ steps.locate.outputs.installer_path }}
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/SHA256SUMS.txt
+          name: project-cortex-windows-x64-release
+          path: dist-release/*
           if-no-files-found: error
 
-      - name: Verify release does not already exist
+      - name: Refuse to overwrite existing release tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,16 +202,19 @@ jobs:
         run: |
           gh release view "${{ github.ref_name }}" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            throw "Release ${{ github.ref_name }} already exists. Bump the version instead of overwriting."
+            throw "Release ${{ github.ref_name }} already exists. Bump version instead of overwriting."
           }
 
-      - name: Publish versioned GitHub Release
+      - name: Publish versioned GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" `
-            "${{ steps.locate.outputs.installer_path }}" `
-            "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/SHA256SUMS.txt" `
+            "dist-release/$env:TAURI_INSTALLER_NAME" `
+            "dist-release/$env:TAURI_INSTALLER_NAME.sha256" `
+            "dist-release/$env:PORTABLE_ZIP_NAME" `
+            "dist-release/$env:PORTABLE_ZIP_NAME.sha256" `
+            "dist-release/release-metadata.json" `
             --title "Project Cortex ${{ github.ref_name }}" `
             --generate-notes

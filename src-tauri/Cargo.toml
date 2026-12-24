@@ -1,6 +1,6 @@
 [package]
 name = "project-cortex"
-version = "0.4.0"
+version = "0.5.0"
 description = "Project Cortex — Fully local cognitive architecture and autonomous Minecraft agent workbench"
 authors = ["Project Cortex Local"]
 license = "MIT"

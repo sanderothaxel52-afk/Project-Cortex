@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatFileSizeBytes,
   getClientReleaseInfo,
   validateInstallerReleaseUrl,
+  validatePortableZipUrl,
+  validateRemoteReleaseMetadata,
   verifySha256Match,
 } from '../release/manifest.ts';
 import {
@@ -54,24 +57,51 @@ describe('release manifest verification', () => {
       null,
     );
     assert.equal(
-      validateInstallerReleaseUrl('https://github.com/acme/cortex/releases/download/v0.4.0/app.zip'),
+      validateInstallerReleaseUrl('https://github.com/acme/cortex/releases/download/v0.5.0/app.zip'),
       null,
     );
     assert.equal(
       validateInstallerReleaseUrl(
-        'https://github.com/acme/cortex/releases/download/v0.4.0/Project-Cortex-Setup-x64.exe',
+        'https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Setup-x64.exe',
       ),
-      'https://github.com/acme/cortex/releases/download/v0.4.0/Project-Cortex-Setup-x64.exe',
+      'https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Setup-x64.exe',
     );
+  });
+
+  it('validates Portable ZIP release URLs and remote release-metadata.json schema', () => {
+    assert.equal(validatePortableZipUrl('https://example.com/p.zip'), null);
+    assert.equal(
+      validatePortableZipUrl('https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Setup-x64.exe'),
+      null,
+    );
+    assert.equal(
+      validatePortableZipUrl('https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Portable-x64.zip'),
+      'https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Portable-x64.zip',
+    );
+    assert.equal(validateRemoteReleaseMetadata({ version: '0.5.0' }), null);
+    const parsed = validateRemoteReleaseMetadata({
+      version: '0.5.0',
+      installerUrl: 'https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Setup-x64.exe',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 52_428_800,
+      portableUrl: 'https://github.com/acme/cortex/releases/download/v0.5.0/Project-Cortex-Portable-x64.zip',
+      signed: false,
+    });
+    assert.ok(parsed);
+    assert.equal(parsed?.version, '0.5.0');
+    assert.equal(parsed?.signed, false);
+    assert.equal(formatFileSizeBytes(parsed?.sizeBytes ?? null), '50.0 MB');
   });
 
   it('reports unpublished honestly when no release URL is configured', () => {
     const info = getClientReleaseInfo();
-    assert.equal(info.appVersion, '0.4.0');
+    assert.equal(info.appVersion, '0.5.0');
     assert.equal(info.installerFilename, 'Project-Cortex-Setup-x64.exe');
+    assert.equal(info.portableFilename, 'Project-Cortex-Portable-x64.zip');
     if (!process.env.NEXT_PUBLIC_CORTEX_RELEASE_URL) {
       assert.equal(info.published, false);
       assert.equal(info.installerUrl, null);
+      assert.equal(info.portableUrl, null);
       assert.ok(info.unavailableReason && info.unavailableReason.length > 0);
     }
   });

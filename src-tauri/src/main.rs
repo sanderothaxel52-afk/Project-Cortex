@@ -2,12 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, System};
-use tauri::State;
+use tauri::{Manager, RunEvent, State};
 
 /// Strictly allowlisted package IDs for official runtime installation via winget on Windows 11.
 const ALLOWED_WINGET_PACKAGES: &[(&str, &str)] = &[
@@ -18,26 +20,7 @@ const ALLOWED_WINGET_PACKAGES: &[(&str, &str)] = &[
 ];
 
 const MAX_SERVICE_RETRIES: u32 = 3;
-
-struct ManagedProcesses {
-    children: Mutex<HashMap<String, Child>>,
-    retries: Mutex<HashMap<String, u32>>,
-    logs: Mutex<Vec<ServiceLogLine>>,
-    training_status: Mutex<String>,
-    emergency_locked: Mutex<bool>,
-}
-
-impl Default for ManagedProcesses {
-    fn default() -> Self {
-        Self {
-            children: Mutex::new(HashMap::new()),
-            retries: Mutex::new(HashMap::new()),
-            logs: Mutex::new(Vec::new()),
-            training_status: Mutex::new("idle".to_string()),
-            emergency_locked: Mutex::new(false),
-        }
-    }
-}
+const SIDECAR_STARTUP_TIMEOUT_MS: u64 = 25_000;
 
 #[derive(Clone, Serialize)]
 struct ServiceLogLine {
@@ -46,6 +29,69 @@ struct ServiceLogLine {
     level: String,
     message: String,
 }
+
+#[derive(Clone, Serialize)]
+struct SidecarStatusSnapshot {
+    running: bool,
+    ready: bool,
+    pid: Option<u32>,
+    port: Option<u16>,
+    url: Option<String>,
+    data_dir: String,
+    portable_mode: bool,
+    restart_count: u32,
+    last_error: Option<String>,
+    diagnostic_tail: Option<String>,
+}
+
+struct ManagedProcesses {
+    children: HashMap<String, Child>,
+    retries: HashMap<String, u32>,
+    logs: Vec<ServiceLogLine>,
+    sidecar_child: Option<Child>,
+    sidecar_port: Option<u16>,
+    sidecar_ready: bool,
+    sidecar_error: Option<String>,
+    sidecar_restarts: u32,
+    data_dir: PathBuf,
+    portable_mode: bool,
+    resource_root: Option<PathBuf>,
+    emergency_locked: bool,
+}
+
+impl ManagedProcesses {
+    fn new(data_dir: PathBuf, portable_mode: bool, resource_root: Option<PathBuf>) -> Self {
+        Self {
+            children: HashMap::new(),
+            retries: HashMap::new(),
+            logs: Vec::new(),
+            sidecar_child: None,
+            sidecar_port: None,
+            sidecar_ready: false,
+            sidecar_error: None,
+            sidecar_restarts: 0,
+            data_dir,
+            portable_mode,
+            resource_root,
+            emergency_locked: false,
+        }
+    }
+
+    fn log(&mut self, service: &str, level: &str, message: &str) {
+        self.logs.push(ServiceLogLine {
+            timestamp_unix_ms: unix_ms(),
+            service: service.to_string(),
+            level: level.to_string(),
+            message: message.to_string(),
+        });
+        if self.logs.len() > 300 {
+            let excess = self.logs.len() - 300;
+            self.logs.drain(0..excess);
+        }
+    }
+}
+
+type SharedState = Arc<Mutex<ManagedProcesses>>;
 
 #[derive(Serialize)]
 struct HostMetrics {
@@ -83,6 +129,7 @@ struct ManagedServiceSnapshot {
 struct TrainingStatusResponse {
     status: String,
     emergency_locked: bool,
+    sidecar_url: Option<String>,
     services: Vec<ManagedServiceSnapshot>,
 }
 
@@ -106,31 +153,31 @@ fn unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn push_log(state: &ManagedProcesses, service: &str, level: &str, message: &str) {
-    if let Ok(mut logs) = state.logs.lock() {
-        logs.push(ServiceLogLine {
-            timestamp_unix_ms: unix_ms(),
-            service: service.to_string(),
-            level: level.to_string(),
-            message: message.to_string(),
-        });
-        if logs.len() > 250 {
-            let excess = logs.len() - 250;
-            logs.drain(0..excess);
+fn detect_data_dir() -> (PathBuf, bool) {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if exe_dir.join("PORTABLE_MODE").exists() {
+                return (exe_dir.join("data").join(".cortex-data"), true);
+            }
         }
     }
-}
-
-fn resolve_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(app_data) = std::env::var("APPDATA") {
-            return PathBuf::from(app_data).join("ProjectCortex");
+            return (
+                PathBuf::from(app_data)
+                    .join("ProjectCortex")
+                    .join(".cortex-data"),
+                false,
+            );
         }
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".cortex-data")
+    (
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".cortex-data"),
+        false,
+    )
 }
 
 fn resolve_confined_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -175,6 +222,298 @@ fn validate_loopback_http_url(raw: &str) -> Result<String, String> {
     }
 }
 
+fn find_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("Unable to allocate local loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Unable to inspect allocated port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Minimal pure-std HTTP loopback request helper (only connects to 127.0.0.1).
+fn loopback_http_request(port: u16, method: &str, path: &str, body: Option<&str>, timeout_ms: u64) -> Result<(u16, String), String> {
+    let addr = format!("127.0.0.1:{port}").parse().map_err(|e| format!("Invalid address: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
+        .map_err(|e| format!("Connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
+
+    let payload = body.unwrap_or("");
+    let req = if method == "POST" {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+    };
+
+    stream.write_all(req.as_bytes()).map_err(|e| format!("Write failed: {e}"))?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| format!("Read failed: {e}"))?;
+    let raw = String::from_utf8_lossy(&buf).to_string();
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((status, body_part))
+}
+
+fn is_child_alive(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
+
+fn stop_owned_child_map(map: &mut HashMap<String, Child>, key: &str) -> bool {
+    if let Some(mut child) = map.remove(key) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return true;
+    }
+    false
+}
+
+fn resolve_node_binary(resource_root: &Option<PathBuf>) -> PathBuf {
+    if let Some(root) = resource_root {
+        let bundled = if cfg!(target_os = "windows") {
+            root.join("runtime").join("node.exe")
+        } else {
+            root.join("runtime").join("node")
+        };
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    PathBuf::from("node")
+}
+
+fn resolve_server_entry(resource_root: &Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(root) = resource_root {
+        let candidate = root.join("server").join("server.js");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let dev_standalone = cwd.join(".next").join("standalone").join("server.js");
+        if dev_standalone.exists() {
+            return Some(dev_standalone);
+        }
+    }
+    None
+}
+
+fn copy_dir_if_missing(src: &Path, dst: &Path) {
+    if !src.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if from.is_dir() {
+                copy_dir_if_missing(&from, &to);
+            } else if !to.exists() {
+                let _ = std::fs::copy(&from, &to);
+            }
+        }
+    }
+}
+
+fn provision_bundled_workers(resource_root: &Option<PathBuf>, data_dir: &Path) {
+    let target_workers = data_dir.join("workers");
+    let _ = std::fs::create_dir_all(&target_workers);
+    if let Some(root) = resource_root {
+        copy_dir_if_missing(&root.join("workers"), &target_workers);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        copy_dir_if_missing(&cwd.join("workers"), &target_workers);
+    }
+}
+
+fn spawn_sidecar(shared: SharedState) {
+    let (node_bin, server_entry, data_dir, port) = {
+        let mut st = match shared.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Duplicate-process prevention: keep healthy existing sidecar
+        if let Some(ref mut child) = st.sidecar_child {
+            if is_child_alive(child) && st.sidecar_ready {
+                return;
+            }
+        }
+
+        let _ = std::fs::create_dir_all(&st.data_dir);
+        provision_bundled_workers(&st.resource_root, &st.data_dir);
+
+        let Some(entry) = resolve_server_entry(&st.resource_root) else {
+            st.sidecar_ready = false;
+            st.sidecar_error = Some(
+                "Bundled Next.js standalone server (resources/server/server.js) was not found."
+                    .to_string(),
+            );
+            st.log("sidecar", "error", "Missing resources/server/server.js.");
+            return;
+        };
+
+        let port = match find_free_loopback_port() {
+            Ok(p) => p,
+            Err(err) => {
+                st.sidecar_ready = false;
+                st.sidecar_error = Some(err.clone());
+                st.log("sidecar", "error", &err);
+                return;
+            }
+        };
+
+        let node_bin = resolve_node_binary(&st.resource_root);
+        st.sidecar_port = Some(port);
+        st.sidecar_ready = false;
+        st.sidecar_error = None;
+        st.log(
+            "sidecar",
+            "info",
+            &format!("Spawning Node.js sidecar on 127.0.0.1:{port} using {}", node_bin.display()),
+        );
+        (node_bin, entry, st.data_dir.clone(), port)
+    };
+
+    let server_dir = server_entry.parent().unwrap_or_else(|| Path::new("."));
+    let spawned = Command::new(&node_bin)
+        .arg(&server_entry)
+        .current_dir(server_dir)
+        .env("HOSTNAME", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("NODE_ENV", "production")
+        .env("CORTEX_RUNTIME_MODE", "tauri_sidecar")
+        .env("CORTEX_DATA_DIR", &data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match spawned {
+        Ok(child) => {
+            let pid = child.id();
+            if let Ok(mut st) = shared.lock() {
+                st.sidecar_child = Some(child);
+                st.log("sidecar", "info", &format!("Sidecar process started (PID {pid})."));
+            }
+        }
+        Err(err) => {
+            if let Ok(mut st) = shared.lock() {
+                st.sidecar_error = Some(format!(
+                    "Failed to launch Node.js runtime ({}): {err}",
+                    node_bin.display()
+                ));
+                st.log("sidecar", "error", &format!("Spawn failed: {err}"));
+            }
+            return;
+        }
+    }
+
+    // Health-check polling thread waiting for real /api/health HTTP 200
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < SIDECAR_STARTUP_TIMEOUT_MS as u128 {
+            if let Ok((code, body)) = loopback_http_request(port, "GET", "/api/health", None, 1000) {
+                if code == 200 && body.contains("\"ok\":true") {
+                    if let Ok(mut st) = shared.lock() {
+                        st.sidecar_ready = true;
+                        st.sidecar_error = None;
+                        st.log("sidecar", "info", &format!("Verified /api/health OK on 127.0.0.1:{port}."));
+                    }
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        }
+
+        if let Ok(mut st) = shared.lock() {
+            if !st.sidecar_ready {
+                st.sidecar_error = Some(format!(
+                    "Timed out after {}s waiting for http://127.0.0.1:{port}/api/health.",
+                    SIDECAR_STARTUP_TIMEOUT_MS / 1000
+                ));
+                st.log("sidecar", "error", "Health check timed out.");
+            }
+        }
+    });
+}
+
+fn shutdown_all_owned(shared: &SharedState) {
+    if let Ok(mut st) = shared.lock() {
+        for key in ["minecraft_worker", "learning_worker"] {
+            if stop_owned_child_map(&mut st.children, key) {
+                st.log(key, "info", "Stopped Cortex-managed worker during shutdown.");
+            }
+        }
+        if let Some(mut child) = st.sidecar_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            st.sidecar_ready = false;
+            st.log("sidecar", "info", "Stopped bundled Node.js sidecar cleanly.");
+        }
+    }
+}
+
+fn proxy_training_control(shared: &SharedState, action: &str, reason: Option<&str>) -> CommandOutcome {
+    let port = match shared.lock() {
+        Ok(st) => {
+            if !st.sidecar_ready {
+                return CommandOutcome {
+                    ok: false,
+                    message: "Local Next.js backend sidecar is not ready yet.".to_string(),
+                    detail: st.sidecar_error.clone(),
+                };
+            }
+            st.sidecar_port
+        }
+        Err(_) => return CommandOutcome { ok: false, message: "State lock error.".to_string(), detail: None },
+    };
+
+    let Some(port) = port else {
+        return CommandOutcome {
+            ok: false,
+            message: "Sidecar port unavailable.".to_string(),
+            detail: None,
+        };
+    };
+
+    let payload = if let Some(r) = reason {
+        serde_json::json!({ "action": action, "reason": r }).to_string()
+    } else {
+        serde_json::json!({ "action": action }).to_string()
+    };
+
+    match loopback_http_request(port, "POST", "/api/training/control", Some(&payload), 15_000) {
+        Ok((status, body)) if (200..300).contains(&status) => CommandOutcome {
+            ok: true,
+            message: format!("Forwarded '{action}' to local Next.js training orchestrator."),
+            detail: Some(body.chars().take(400).collect()),
+        },
+        Ok((status, body)) => CommandOutcome {
+            ok: false,
+            message: format!("Backend training controller returned HTTP {status}."),
+            detail: Some(body.chars().take(400).collect()),
+        },
+        Err(err) => CommandOutcome {
+            ok: false,
+            message: format!("Failed to reach local backend on 127.0.0.1:{port}."),
+            detail: Some(err),
+        },
+    }
+}
+
 fn probe_binary_version(bin: &str, args: &[&str]) -> (bool, Option<String>) {
     let output = Command::new(bin)
         .args(args)
@@ -200,59 +539,123 @@ fn probe_binary_version(bin: &str, args: &[&str]) -> (bool, Option<String>) {
     }
 }
 
-fn is_child_alive(child: &mut Child) -> bool {
-    matches!(child.try_wait(), Ok(None))
-}
-
-fn stop_owned_child(state: &ManagedProcesses, key: &str) -> bool {
-    if let Ok(mut map) = state.children.lock() {
-        if let Some(mut child) = map.remove(key) {
-            let _ = child.kill();
-            let _ = child.wait();
-            push_log(state, key, "info", "Stopped Cortex-managed worker process.");
-            return true;
-        }
-    }
-    false
-}
-
-fn snapshot_services(state: &ManagedProcesses) -> Vec<ManagedServiceSnapshot> {
+fn snapshot_services(st: &mut ManagedProcesses) -> Vec<ManagedServiceSnapshot> {
     let mut out = Vec::new();
-    let retries_map = state.retries.lock().ok();
-    if let Ok(mut children) = state.children.lock() {
-        for key in ["ollama", "minecraft_worker", "learning_worker"] {
-            let mut running = false;
-            let mut pid = None;
-            let owned = children.contains_key(key);
-            if let Some(child) = children.get_mut(key) {
-                running = is_child_alive(child);
-                if running {
-                    pid = Some(child.id());
-                }
+    for key in ["ollama", "minecraft_worker", "learning_worker"] {
+        let mut running = false;
+        let mut pid = None;
+        let owned = st.children.contains_key(key);
+        if let Some(child) = st.children.get_mut(key) {
+            running = is_child_alive(child);
+            if running {
+                pid = Some(child.id());
             }
-            let retry_count = retries_map
-                .as_ref()
-                .and_then(|m| m.get(key).copied())
-                .unwrap_or(0);
-            out.push(ManagedServiceSnapshot {
-                id: key.to_string(),
-                owned_by_cortex: owned,
-                pid,
-                running,
-                retries: retry_count,
-                max_retries: MAX_SERVICE_RETRIES,
-            });
         }
+        let retries = st.retries.get(key).copied().unwrap_or(0);
+        out.push(ManagedServiceSnapshot {
+            id: key.to_string(),
+            owned_by_cortex: owned,
+            pid,
+            running,
+            retries,
+            max_retries: MAX_SERVICE_RETRIES,
+        });
     }
     out
 }
 
 #[tauri::command]
-fn cortex_get_system_metrics() -> Result<HostMetrics, String> {
+fn cortex_get_sidecar_endpoint(state: State<'_, SharedState>) -> Result<String, String> {
+    let st = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+    match (st.sidecar_ready, st.sidecar_port) {
+        (true, Some(port)) => Ok(format!("http://127.0.0.1:{port}")),
+        _ => Err(st
+            .sidecar_error
+            .clone()
+            .unwrap_or_else(|| "Local sidecar is still initializing.".to_string())),
+    }
+}
+
+#[tauri::command]
+fn cortex_get_sidecar_status(state: State<'_, SharedState>) -> SidecarStatusSnapshot {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SidecarStatusSnapshot {
+                running: false,
+                ready: false,
+                pid: None,
+                port: None,
+                url: None,
+                data_dir: String::new(),
+                portable_mode: false,
+                restart_count: 0,
+                last_error: Some("Internal state lock error.".to_string()),
+                diagnostic_tail: None,
+            }
+        }
+    };
+    let (running, pid) = if let Some(ref mut child) = st.sidecar_child {
+        if is_child_alive(child) {
+            (true, Some(child.id()))
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+    let tail = st
+        .logs
+        .iter()
+        .rev()
+        .take(5)
+        .map(|l| format!("[{}] {}", l.service, l.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    SidecarStatusSnapshot {
+        running,
+        ready: st.sidecar_ready && running,
+        pid,
+        port: st.sidecar_port,
+        url: st.sidecar_port.map(|p| format!("http://127.0.0.1:{p}")),
+        data_dir: st.data_dir.to_string_lossy().to_string(),
+        portable_mode: st.portable_mode,
+        restart_count: st.sidecar_restarts,
+        last_error: st.sidecar_error.clone(),
+        diagnostic_tail: if tail.is_empty() { None } else { Some(tail) },
+    }
+}
+
+#[tauri::command]
+fn cortex_restart_sidecar(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    if let Ok(mut st) = shared.lock() {
+        if let Some(mut child) = st.sidecar_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        st.sidecar_ready = false;
+        st.sidecar_restarts += 1;
+        st.log("sidecar", "info", "Restarting bundled Node.js sidecar.");
+    }
+    spawn_sidecar(shared);
+    CommandOutcome {
+        ok: true,
+        message: "Restarting bundled Node.js sidecar.".to_string(),
+        detail: None,
+    }
+}
+
+#[tauri::command]
+fn cortex_get_system_metrics(state: State<'_, SharedState>) -> Result<HostMetrics, String> {
     let mut sys = System::new_all();
     sys.refresh_all();
     let disks = Disks::new_with_refreshed_list();
-    let data_dir = resolve_data_dir();
+    let data_dir = state
+        .lock()
+        .map(|s| s.data_dir.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     let (disk_total, disk_free) = disks
         .list()
@@ -277,7 +680,7 @@ fn cortex_get_system_metrics() -> Result<HostMetrics, String> {
         available_ram_bytes: sys.available_memory(),
         disk_total_bytes: disk_total,
         disk_free_bytes: disk_free,
-        data_dir: data_dir.to_string_lossy().to_string(),
+        data_dir,
         captured_at_unix_ms: unix_ms(),
     })
 }
@@ -322,77 +725,71 @@ fn cortex_inspect_system() -> Result<Vec<RuntimeProbe>, String> {
 }
 
 #[tauri::command]
-fn check_service_status(state: State<'_, ManagedProcesses>) -> Vec<ManagedServiceSnapshot> {
-    snapshot_services(&state)
-}
-
-#[tauri::command]
-fn get_training_status(state: State<'_, ManagedProcesses>) -> TrainingStatusResponse {
-    let status = state
-        .training_status
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_else(|_| "idle".to_string());
-    let emergency_locked = state
-        .emergency_locked
-        .lock()
-        .map(|b| *b)
-        .unwrap_or(false);
-    TrainingStatusResponse {
-        status,
-        emergency_locked,
-        services: snapshot_services(&state),
+fn check_service_status(state: State<'_, SharedState>) -> Vec<ManagedServiceSnapshot> {
+    match state.lock() {
+        Ok(mut st) => snapshot_services(&mut st),
+        Err(_) => Vec::new(),
     }
 }
 
 #[tauri::command]
-fn get_service_logs(state: State<'_, ManagedProcesses>) -> Vec<ServiceLogLine> {
-    state
-        .logs
-        .lock()
-        .map(|l| l.clone())
-        .unwrap_or_default()
+fn get_training_status(state: State<'_, SharedState>) -> TrainingStatusResponse {
+    match state.lock() {
+        Ok(mut st) => TrainingStatusResponse {
+            status: if st.emergency_locked {
+                "emergency_stopped".to_string()
+            } else if st.sidecar_ready {
+                "ready".to_string()
+            } else {
+                "starting".to_string()
+            },
+            emergency_locked: st.emergency_locked,
+            sidecar_url: st.sidecar_port.map(|p| format!("http://127.0.0.1:{p}")),
+            services: snapshot_services(&mut st),
+        },
+        Err(_) => TrainingStatusResponse {
+            status: "error".to_string(),
+            emergency_locked: false,
+            sidecar_url: None,
+            services: Vec::new(),
+        },
+    }
 }
 
 #[tauri::command]
-fn start_ollama(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
-    // Duplicate process prevention: reuse existing Cortex-managed alive instance
-    if let Ok(mut children) = state.children.lock() {
-        if let Some(child) = children.get_mut("ollama") {
-            if is_child_alive(child) {
-                return Ok(CommandOutcome {
-                    ok: true,
-                    message: "Reusing already-running Cortex-managed Ollama process.".to_string(),
-                    detail: Some(format!("PID {}", child.id())),
-                });
-            }
+fn get_service_logs(state: State<'_, SharedState>) -> Vec<ServiceLogLine> {
+    state.lock().map(|s| s.logs.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn start_ollama(state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
+    let mut st = state.lock().map_err(|_| "State lock error".to_string())?;
+    if let Some(child) = st.children.get_mut("ollama") {
+        if is_child_alive(child) {
+            return Ok(CommandOutcome {
+                ok: true,
+                message: "Reusing already-running Cortex-managed Ollama process.".to_string(),
+                detail: Some(format!("PID {}", child.id())),
+            });
         }
     }
-
     let (installed, _) = probe_binary_version("ollama", &["--version"]);
     if !installed {
-        push_log(&state, "ollama", "warn", "Ollama binary not found on PATH.");
+        st.log("ollama", "warn", "Ollama binary not found on PATH.");
         return Ok(CommandOutcome {
             ok: false,
             message: "Ollama is not installed locally.".to_string(),
             detail: Some("Install from https://ollama.com/download/windows".to_string()),
         });
     }
-
-    let retry_count = state
-        .retries
-        .lock()
-        .ok()
-        .and_then(|m| m.get("ollama").copied())
-        .unwrap_or(0);
+    let retry_count = st.retries.get("ollama").copied().unwrap_or(0);
     if retry_count >= MAX_SERVICE_RETRIES {
         return Ok(CommandOutcome {
             ok: false,
-            message: "Ollama restart limit reached. Inspect logs before retrying.".to_string(),
-            detail: Some(format!("{retry_count}/{MAX_SERVICE_RETRIES} attempts used")),
+            message: "Ollama restart limit reached.".to_string(),
+            detail: None,
         });
     }
-
     match Command::new("ollama")
         .arg("serve")
         .env("OLLAMA_HOST", "127.0.0.1:11434")
@@ -403,10 +800,8 @@ fn start_ollama(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, St
     {
         Ok(child) => {
             let pid = child.id();
-            if let Ok(mut map) = state.children.lock() {
-                map.insert("ollama".to_string(), child);
-            }
-            push_log(&state, "ollama", "info", &format!("Started Ollama on 127.0.0.1:11434 (PID {pid})."));
+            st.children.insert("ollama".to_string(), child);
+            st.log("ollama", "info", &format!("Started Ollama on 127.0.0.1:11434 (PID {pid})."));
             Ok(CommandOutcome {
                 ok: true,
                 message: "Started local Ollama service bound to 127.0.0.1:11434.".to_string(),
@@ -414,10 +809,8 @@ fn start_ollama(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, St
             })
         }
         Err(err) => {
-            if let Ok(mut r) = state.retries.lock() {
-                *r.entry("ollama".to_string()).or_insert(0) += 1;
-            }
-            push_log(&state, "ollama", "error", &format!("Failed to start Ollama: {err}"));
+            *st.retries.entry("ollama".to_string()).or_insert(0) += 1;
+            st.log("ollama", "error", &format!("Failed to start Ollama: {err}"));
             Ok(CommandOutcome {
                 ok: false,
                 message: "Failed to launch local Ollama service.".to_string(),
@@ -428,34 +821,37 @@ fn start_ollama(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, St
 }
 
 #[tauri::command]
-fn cortex_start_ollama(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
+fn cortex_start_ollama(state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
     start_ollama(state)
 }
 
 #[tauri::command]
-fn start_minecraft_worker(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
-    let data_dir = resolve_data_dir();
-    let script = resolve_confined_path(&data_dir, "workers/minecraft/worker.js")?;
+fn start_minecraft_worker(state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
+    let mut st = state.lock().map_err(|_| "State lock error".to_string())?;
+    provision_bundled_workers(&st.resource_root, &st.data_dir);
+    let script = resolve_confined_path(&st.data_dir, "workers/minecraft/worker.js")?;
     if !script.exists() {
         return Ok(CommandOutcome {
             ok: false,
-            message: "Minecraft worker script not found in workers/minecraft/.".to_string(),
+            message: "Minecraft worker script missing.".to_string(),
             detail: Some(script.to_string_lossy().to_string()),
         });
     }
-    if let Ok(mut children) = state.children.lock() {
-        if let Some(child) = children.get_mut("minecraft_worker") {
-            if is_child_alive(child) {
-                return Ok(CommandOutcome {
-                    ok: true,
-                    message: "Reusing already-running Minecraft worker.".to_string(),
-                    detail: Some(format!("PID {}", child.id())),
-                });
-            }
+    if let Some(child) = st.children.get_mut("minecraft_worker") {
+        if is_child_alive(child) {
+            return Ok(CommandOutcome {
+                ok: true,
+                message: "Reusing already-running Minecraft worker.".to_string(),
+                detail: Some(format!("PID {}", child.id())),
+            });
         }
     }
-    match Command::new("node")
+    let node_bin = resolve_node_binary(&st.resource_root);
+    match Command::new(&node_bin)
         .arg(&script)
+        .env("CORTEX_DATA_DIR", &st.data_dir)
+        .env("MC_WORKER_HOST", "127.0.0.1")
+        .env("MC_WORKER_PORT", "4101")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -463,13 +859,11 @@ fn start_minecraft_worker(state: State<'_, ManagedProcesses>) -> Result<CommandO
     {
         Ok(child) => {
             let pid = child.id();
-            if let Ok(mut map) = state.children.lock() {
-                map.insert("minecraft_worker".to_string(), child);
-            }
-            push_log(&state, "minecraft_worker", "info", &format!("Started Minecraft worker (PID {pid})."));
+            st.children.insert("minecraft_worker".to_string(), child);
+            st.log("minecraft_worker", "info", &format!("Started Minecraft worker (PID {pid})."));
             Ok(CommandOutcome {
                 ok: true,
-                message: "Started local Mineflayer worker sidecar.".to_string(),
+                message: "Started local Mineflayer worker on 127.0.0.1:4101.".to_string(),
                 detail: Some(format!("PID {pid}")),
             })
         }
@@ -482,34 +876,41 @@ fn start_minecraft_worker(state: State<'_, ManagedProcesses>) -> Result<CommandO
 }
 
 #[tauri::command]
-fn start_learning_worker(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
-    let data_dir = resolve_data_dir();
-    let venv_python = if cfg!(target_os = "windows") {
-        resolve_confined_path(&data_dir, "workers/learning/.venv/Scripts/python.exe")?
-    } else {
-        resolve_confined_path(&data_dir, "workers/learning/.venv/bin/python")?
-    };
-    let script = resolve_confined_path(&data_dir, "workers/learning/worker.py")?;
-    if !venv_python.exists() || !script.exists() {
+fn start_learning_worker(state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
+    let mut st = state.lock().map_err(|_| "State lock error".to_string())?;
+    provision_bundled_workers(&st.resource_root, &st.data_dir);
+    let script = resolve_confined_path(&st.data_dir, "workers/learning/worker.py")?;
+    if !script.exists() {
         return Ok(CommandOutcome {
             ok: false,
-            message: "Isolated Python RL venv or worker.py not installed yet.".to_string(),
+            message: "Python learning worker script missing.".to_string(),
             detail: Some(script.to_string_lossy().to_string()),
         });
     }
-    if let Ok(mut children) = state.children.lock() {
-        if let Some(child) = children.get_mut("learning_worker") {
-            if is_child_alive(child) {
-                return Ok(CommandOutcome {
-                    ok: true,
-                    message: "Reusing already-running Python learning worker.".to_string(),
-                    detail: Some(format!("PID {}", child.id())),
-                });
-            }
+    if let Some(child) = st.children.get_mut("learning_worker") {
+        if is_child_alive(child) {
+            return Ok(CommandOutcome {
+                ok: true,
+                message: "Reusing already-running Python learning worker.".to_string(),
+                detail: Some(format!("PID {}", child.id())),
+            });
         }
     }
-    match Command::new(&venv_python)
+    let venv_python = if cfg!(target_os = "windows") {
+        resolve_confined_path(&st.data_dir, "workers/learning/.venv/Scripts/python.exe")?
+    } else {
+        resolve_confined_path(&st.data_dir, "workers/learning/.venv/bin/python")?
+    };
+    let python_bin = if venv_python.exists() {
+        venv_python
+    } else {
+        PathBuf::from(if cfg!(target_os = "windows") { "python" } else { "python3" })
+    };
+    match Command::new(&python_bin)
         .arg(&script)
+        .env("CORTEX_DATA_DIR", &st.data_dir)
+        .env("RL_WORKER_HOST", "127.0.0.1")
+        .env("RL_WORKER_PORT", "4102")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -517,13 +918,11 @@ fn start_learning_worker(state: State<'_, ManagedProcesses>) -> Result<CommandOu
     {
         Ok(child) => {
             let pid = child.id();
-            if let Ok(mut map) = state.children.lock() {
-                map.insert("learning_worker".to_string(), child);
-            }
-            push_log(&state, "learning_worker", "info", &format!("Started Python RL worker (PID {pid})."));
+            st.children.insert("learning_worker".to_string(), child);
+            st.log("learning_worker", "info", &format!("Started Python RL worker (PID {pid})."));
             Ok(CommandOutcome {
                 ok: true,
-                message: "Started local Python RL worker.".to_string(),
+                message: "Started local Python RL worker on 127.0.0.1:4102.".to_string(),
                 detail: Some(format!("PID {pid}")),
             })
         }
@@ -536,12 +935,13 @@ fn start_learning_worker(state: State<'_, ManagedProcesses>) -> Result<CommandOu
 }
 
 #[tauri::command]
-fn stop_worker(worker: String, state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
+fn stop_worker(worker: String, state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
     let key = worker.trim().to_lowercase();
     if key != "minecraft_worker" && key != "learning_worker" && key != "ollama" {
         return Err("Unsupported worker identifier.".to_string());
     }
-    let stopped = stop_owned_child(&state, &key);
+    let mut st = state.lock().map_err(|_| "State lock error".to_string())?;
+    let stopped = stop_owned_child_map(&mut st.children, &key);
     Ok(CommandOutcome {
         ok: true,
         message: if stopped {
@@ -554,87 +954,66 @@ fn stop_worker(worker: String, state: State<'_, ManagedProcesses>) -> Result<Com
 }
 
 #[tauri::command]
-fn start_cortex(state: State<'_, ManagedProcesses>) -> Result<CommandOutcome, String> {
-    if state.emergency_locked.lock().map(|b| *b).unwrap_or(false) {
-        return Ok(CommandOutcome {
-            ok: false,
-            message: "Emergency Stop is active. Reset emergency latch before starting.".to_string(),
-            detail: None,
-        });
+fn start_cortex(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    if let Ok(st) = shared.lock() {
+        if st.emergency_locked {
+            return CommandOutcome {
+                ok: false,
+                message: "Emergency Stop is active. Reset emergency latch before starting.".to_string(),
+                detail: None,
+            };
+        }
     }
-    if let Ok(mut s) = state.training_status.lock() {
-        *s = "running".to_string();
-    }
-    push_log(&state, "orchestrator", "info", "Native orchestrator entered running state.");
-    Ok(CommandOutcome {
-        ok: true,
-        message: "Cortex native controller activated.".to_string(),
-        detail: None,
-    })
+    proxy_training_control(&shared, "start", None)
 }
 
 #[tauri::command]
-fn pause_cortex(state: State<'_, ManagedProcesses>) -> CommandOutcome {
-    if let Ok(mut s) = state.training_status.lock() {
-        *s = "paused".to_string();
-    }
-    push_log(&state, "orchestrator", "info", "Paused autonomous operation.");
-    CommandOutcome {
-        ok: true,
-        message: "Paused autonomous operation; state preserved.".to_string(),
-        detail: None,
-    }
+fn pause_cortex(state: State<'_, SharedState>) -> CommandOutcome {
+    proxy_training_control(state.inner(), "pause", None)
 }
 
 #[tauri::command]
-fn resume_cortex(state: State<'_, ManagedProcesses>) -> CommandOutcome {
-    if state.emergency_locked.lock().map(|b| *b).unwrap_or(false) {
-        return CommandOutcome {
-            ok: false,
-            message: "Cannot resume while Emergency Stop lock is active.".to_string(),
-            detail: None,
-        };
+fn resume_cortex(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    if let Ok(st) = shared.lock() {
+        if st.emergency_locked {
+            return CommandOutcome {
+                ok: false,
+                message: "Cannot resume while Emergency Stop lock is active.".to_string(),
+                detail: None,
+            };
+        }
     }
-    if let Ok(mut s) = state.training_status.lock() {
-        *s = "running".to_string();
-    }
-    push_log(&state, "orchestrator", "info", "Resumed autonomous operation.");
-    CommandOutcome {
-        ok: true,
-        message: "Resumed autonomous operation.".to_string(),
-        detail: None,
-    }
+    proxy_training_control(&shared, "resume", None)
 }
 
 #[tauri::command]
-fn stop_cortex(state: State<'_, ManagedProcesses>) -> CommandOutcome {
-    let _ = stop_owned_child(&state, "minecraft_worker");
-    let _ = stop_owned_child(&state, "learning_worker");
-    if let Ok(mut s) = state.training_status.lock() {
-        *s = "stopped".to_string();
+fn stop_cortex(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    let res = proxy_training_control(&shared, "stop", None);
+    if let Ok(mut st) = shared.lock() {
+        let _ = stop_owned_child_map(&mut st.children, "minecraft_worker");
+        let _ = stop_owned_child_map(&mut st.children, "learning_worker");
+        st.log("orchestrator", "info", "Stopped Cortex-managed workers; external Ollama left running.");
     }
-    push_log(&state, "orchestrator", "info", "Stopped Cortex-managed workers; external Ollama left running.");
-    CommandOutcome {
-        ok: true,
-        message: "Stopped Cortex-managed workers cleanly.".to_string(),
-        detail: None,
-    }
+    res
 }
 
 #[tauri::command]
-fn emergency_stop(state: State<'_, ManagedProcesses>) -> CommandOutcome {
-    if let Ok(mut lock) = state.emergency_locked.lock() {
-        *lock = true;
+fn emergency_stop(state: State<'_, SharedState>) -> CommandOutcome {
+    let shared = state.inner().clone();
+    // Immediately latch & kill owned workers WITHOUT waiting for sidecar response
+    if let Ok(mut st) = shared.lock() {
+        st.emergency_locked = true;
+        let _ = stop_owned_child_map(&mut st.children, "minecraft_worker");
+        let _ = stop_owned_child_map(&mut st.children, "learning_worker");
+        st.log("orchestrator", "error", "EMERGENCY STOP engaged immediately in native backend.");
     }
-    if let Ok(mut s) = state.training_status.lock() {
-        *s = "emergency_stopped".to_string();
-    }
-    let _ = stop_owned_child(&state, "minecraft_worker");
-    let _ = stop_owned_child(&state, "learning_worker");
-    push_log(&state, "orchestrator", "error", "EMERGENCY STOP triggered. All Cortex-managed workers halted immediately.");
+    let _ = proxy_training_control(&shared, "emergency_stop", Some("Native Emergency Stop"));
     CommandOutcome {
         ok: true,
-        message: "Emergency Stop engaged. All autonomous actions halted immediately.".to_string(),
+        message: "Emergency Stop engaged. All Cortex-managed workers halted immediately.".to_string(),
         detail: None,
     }
 }
@@ -708,8 +1087,8 @@ fn cortex_install_runtime_winget(component_id: String) -> Result<CommandOutcome,
 }
 
 #[tauri::command]
-fn cortex_db_exec() -> Result<CommandOutcome, String> {
-    let data_dir = resolve_data_dir();
+fn cortex_db_exec(state: State<'_, SharedState>) -> Result<CommandOutcome, String> {
+    let data_dir = state.lock().map_err(|_| "State lock error".to_string())?.data_dir.clone();
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("Unable to prepare local data directory: {e}"))?;
     let db_path = resolve_confined_path(&data_dir, "cortex.db")?;
@@ -721,43 +1100,11 @@ fn cortex_db_exec() -> Result<CommandOutcome, String> {
 }
 
 #[tauri::command]
-fn cortex_mc_worker_control(req: WorkerControlRequest) -> Result<CommandOutcome, String> {
-    let action = req.action.trim().to_lowercase();
-    if req.worker.trim().to_lowercase() != "minecraft" {
-        return Err("Invalid worker target for Minecraft controller.".to_string());
-    }
-    if action != "status" && action != "stop" && action != "start" {
-        return Err("Unsupported worker action. Allowed: status, start, stop.".to_string());
-    }
-    Ok(CommandOutcome {
-        ok: false,
-        message: "Use start_minecraft_worker / stop_worker commands to manage the local Mineflayer sidecar.".to_string(),
-        detail: Some(format!("Requested action: {action}")),
-    })
-}
-
-#[tauri::command]
-fn cortex_rl_worker_control(req: WorkerControlRequest) -> Result<CommandOutcome, String> {
-    let action = req.action.trim().to_lowercase();
-    if req.worker.trim().to_lowercase() != "learning" {
-        return Err("Invalid worker target for Python RL controller.".to_string());
-    }
-    if action != "status" && action != "stop" && action != "start" {
-        return Err("Unsupported worker action. Allowed: status, start, stop.".to_string());
-    }
-    Ok(CommandOutcome {
-        ok: false,
-        message: "Use start_learning_worker / stop_worker commands to manage the local Python RL sidecar.".to_string(),
-        detail: Some(format!("Requested action: {action}")),
-    })
-}
-
-#[tauri::command]
 fn cortex_set_offline_firewall(enabled: bool) -> Result<CommandOutcome, String> {
     Ok(CommandOutcome {
         ok: true,
         message: if enabled {
-            "Offline loopback-only policy active. Non-loopback endpoints are rejected.".to_string()
+            "Offline loopback-only policy active. Sidecar binds exclusively to 127.0.0.1.".to_string()
         } else {
             "Loopback-only policy remains enforced by default in Tauri CSP.".to_string()
         },
@@ -766,9 +1113,29 @@ fn cortex_set_offline_firewall(enabled: bool) -> Result<CommandOutcome, String> 
 }
 
 fn main() {
-    tauri::Builder::default()
-        .manage(ManagedProcesses::default())
+    let (data_dir, portable_mode) = detect_data_dir();
+    let shared: SharedState = Arc::new(Mutex::new(ManagedProcesses::new(
+        data_dir,
+        portable_mode,
+        None,
+    )));
+    let setup_shared = shared.clone();
+    let exit_shared = shared.clone();
+
+    let app = tauri::Builder::default()
+        .manage(shared)
+        .setup(move |app| {
+            let res_dir = app.path().resource_dir().ok();
+            if let Ok(mut st) = setup_shared.lock() {
+                st.resource_root = res_dir;
+            }
+            spawn_sidecar(setup_shared.clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            cortex_get_sidecar_endpoint,
+            cortex_get_sidecar_status,
+            cortex_restart_sidecar,
             cortex_get_system_metrics,
             inspect_system,
             cortex_inspect_system,
@@ -788,10 +1155,14 @@ fn main() {
             cortex_ollama_probe,
             cortex_install_runtime_winget,
             cortex_db_exec,
-            cortex_mc_worker_control,
-            cortex_rl_worker_control,
             cortex_set_offline_firewall
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Project Cortex desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Project Cortex desktop application");
+
+    app.run(move |_handle, event| {
+        if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+            shutdown_all_owned(&exit_shared);
+        }
+    });
 }

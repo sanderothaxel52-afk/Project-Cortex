@@ -44,7 +44,15 @@ import type {
   WindowsStartupSettings,
 } from '@/lib/training/types';
 
-const DATA_DIR = path.resolve(process.cwd(), '.cortex-data');
+function resolveInitialDataDir(): string {
+  const override = process.env.CORTEX_DATA_DIR?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.resolve(process.cwd(), '.cortex-data');
+}
+
+const DATA_DIR = resolveInitialDataDir();
 const DB_PATH = resolveConfinedPath(DATA_DIR, 'cortex.db');
 
 let dbInstance: DatabaseSync | null = null;

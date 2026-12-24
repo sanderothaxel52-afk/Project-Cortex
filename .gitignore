@@ -5,3 +5,6 @@ coverage/
 *.log
 .env*
 !.env.example
+src-tauri/resources/
+src-tauri/target/
+dist-release/
